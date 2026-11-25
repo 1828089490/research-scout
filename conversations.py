@@ -1,6 +1,6 @@
 """对话记录的读写：对话表（一个对话一行）和轮次表（一轮一行）。"""
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from uuid import UUID
 
 import psycopg
@@ -13,6 +13,15 @@ from tools import Citations, Source
 # 但滑动窗口只需要近似值；而且 cl100k_base 已经预下载进 Docker 镜像，运行时不用联网
 ENCODING = tiktoken.get_encoding("cl100k_base")
 TITLE_MAX_CHARS = 50
+
+
+@dataclass
+class Turn:
+    turn_index: int
+    question: str
+    answer: str
+    citations: dict  # 编号（字符串）-> 来源快照
+    tokens: int
 
 
 def conversation_exists(conn: psycopg.Connection, conversation_id: UUID) -> bool:
@@ -32,6 +41,30 @@ def load_citations(conn: psycopg.Connection, conversation_id: UUID) -> Citations
         for number, source in turn_citations.items():
             citations.add_known(int(number), Source(**source))
     return citations
+
+
+def load_answers(conn: psycopg.Connection, conversation_id: UUID) -> list[str]:
+    # 这个对话各轮的原始回答，从早到晚；用来算显示编号
+    rows = conn.execute(
+        "SELECT answer FROM turns WHERE conversation_id = %s ORDER BY turn_index", (conversation_id,)
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def load_window_turns(conn: psycopg.Connection, conversation_id: UUID, limit: int = 50) -> list[Turn]:
+    # 摘要还没有覆盖到的轮次，从新到旧排列；滑动窗口从这里面挑
+    rows = conn.execute(
+        """
+        SELECT turns.turn_index, turns.question, turns.answer, turns.citations, turns.tokens
+        FROM turns
+        JOIN conversations ON conversations.id = turns.conversation_id
+        WHERE turns.conversation_id = %s AND turns.turn_index > conversations.summary_through_turn
+        ORDER BY turns.turn_index DESC
+        LIMIT %s
+        """,
+        (conversation_id, limit),
+    ).fetchall()
+    return [Turn(*row) for row in rows]
 
 
 def save_turn(

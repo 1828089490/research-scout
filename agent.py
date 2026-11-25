@@ -26,10 +26,12 @@ INSTRUCTIONS = """你是 research-scout，一个帮助用户调研学术论文�
 - 对比多篇论文时，按论文分别检索：每次检索的 arxiv_ids 只填一篇，不要指望一次检索同时覆盖几篇论文。
 - 检索到的段落不够完整时，用 read_section 读整节。
 - 不要重复做同样的检索。
+- 用户用"它""这个"等指代前面说过的内容时，结合对话历史来理解。
 
 回答要求：
-- 用用户提问的语言回答。
+- 用用户提问的语言回答；中文一律用简体字。
 - 来自论文的每个说法，都在句末标注引用编号，格式是【n】，n 是工具结果里的 citation。只能使用工具结果里出现过的编号，不能编造。一个说法有多个来源时写成【1】【3】。
+- 对话历史里出现过的编号在整个对话里都有效。但要支撑新的说法，只能用本轮工具结果里的编号，或"某轮回答引用的原文"里给出了原文的编号。
 - 答案在图或表里时，说明是哪张图或哪张表，并标注它的编号。
 - 资料不足以回答时，直接说明还缺什么。可以补充常识性的背景，但要说明这部分不是来自论文库，也不标编号。"""
 
@@ -111,13 +113,19 @@ def run_turn(
     question: str,
     effort: str = DEFAULT_REASONING_EFFORT,
     citations: Citations | None = None,
+    history: list | None = None,
 ) -> TurnResult:
-    """跑一轮问答。citations 是这个对话以前各轮的编号表；不传表示新对话，编号从 1 开始。"""
+    """跑一轮问答。
+
+    citations：这个对话以前各轮的编号表；不传表示新对话，编号从 1 开始。
+    history：放在当前问题前面的消息（论文库目录、最近几轮、引用的原文），由 context.py 拼好。
+    """
     model = os.environ["OPENAI_MODEL"]
     if citations is None:
         citations = Citations()
     ctx = ToolContext(conn, client, citations)
-    items: list = [{"role": "user", "content": question}]  # 这一轮发给模型的全部内容，每一步往后追加
+    # 这一轮发给模型的全部内容：历史 + 当前问题，之后每一步往后追加
+    items: list = [*(history or []), {"role": "user", "content": question}]
     steps = []
     turn_start = time.perf_counter()
 
