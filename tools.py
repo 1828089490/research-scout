@@ -33,19 +33,20 @@ class ToolError(Exception):
 
 @dataclass
 class Source:
-    # 一个引用编号指向的来源；link 是给前端的跳转链接，不发给模型
+    # 一个引用编号指向的来源；link 是给前端的跳转链接，不发给模型。
+    # content 是块的原文：以后的轮次要用（滑动窗口里最近一轮带上被引用的块、read_turns）
     chunk_id: int
     arxiv_id: str
     title: str
     section: str | None
     link: str | None
+    content: str
 
 
 class Citations:
     """给工具返回的每个块分配引用编号。同一个块再次出现时，沿用原来的编号。"""
 
     def __init__(self, start: int = 1):
-        # 现在每轮都从 1 开始；接上对话表以后，从这个对话已经用到的最大编号 + 1 开始
         self.next_number = start
         self.sources: dict[int, Source] = {}  # 编号 -> 来源
         self._by_chunk: dict[int, int] = {}  # chunk_id -> 编号
@@ -56,6 +57,12 @@ class Citations:
             self.sources[self.next_number] = source
             self.next_number += 1
         return self._by_chunk[source.chunk_id]
+
+    def add_known(self, number: int, source: Source) -> None:
+        # 装入以前轮次已经分配过的编号
+        self.sources[number] = source
+        self._by_chunk[source.chunk_id] = number
+        self.next_number = max(self.next_number, number + 1)
 
 
 @dataclass
@@ -149,7 +156,7 @@ def run_search_library(ctx: ToolContext, query: str, arxiv_ids: list[str] | None
     headings = load_headings(ctx.conn, list({h.arxiv_id for h in hits}))
     result["results"] = [
         {
-            "citation": ctx.citations.number_for(Source(h.chunk_id, h.arxiv_id, h.title, h.section, h.link)),
+            "citation": ctx.citations.number_for(Source(h.chunk_id, h.arxiv_id, h.title, h.section, h.link, h.content)),
             "paper": paper_label(h.title, h.arxiv_id),
             "section": section_path(h.section, headings.get(h.arxiv_id, {})),
             "kind": h.kind,
@@ -237,7 +244,7 @@ def run_read_section(ctx: ToolContext, arxiv_id: str, section: str) -> dict:
         used_tokens += token_count
         chunks.append(
             {
-                "citation": ctx.citations.number_for(Source(chunk_id, arxiv_id, title, chunk_section, link)),
+                "citation": ctx.citations.number_for(Source(chunk_id, arxiv_id, title, chunk_section, link, content)),
                 "section": section_path(chunk_section, headings),
                 "kind": kind,
                 "content": content,

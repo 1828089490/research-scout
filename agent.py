@@ -106,10 +106,16 @@ def finish(response, citations: Citations, steps: list[StepLog], turn_start: flo
 
 
 def run_turn(
-    conn: psycopg.Connection, client: OpenAI, question: str, effort: str = DEFAULT_REASONING_EFFORT
+    conn: psycopg.Connection,
+    client: OpenAI,
+    question: str,
+    effort: str = DEFAULT_REASONING_EFFORT,
+    citations: Citations | None = None,
 ) -> TurnResult:
+    """跑一轮问答。citations 是这个对话以前各轮的编号表；不传表示新对话，编号从 1 开始。"""
     model = os.environ["OPENAI_MODEL"]
-    citations = Citations()
+    if citations is None:
+        citations = Citations()
     ctx = ToolContext(conn, client, citations)
     items: list = [{"role": "user", "content": question}]  # 这一轮发给模型的全部内容，每一步往后追加
     steps = []
