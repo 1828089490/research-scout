@@ -15,6 +15,7 @@ APPENDIX_PATTERN = r"^[A-Z](\.[0-9]+)* "
 
 @dataclass
 class SearchResult:
+    chunk_id: int  # 块在 chunks 表里的 id，引用编号要靠它对应到具体的块
     arxiv_id: str
     title: str
     section: str | None
@@ -49,7 +50,7 @@ def search_library(
 
     # 拼进 SQL 的只有上面这些写死的条件，所有的值都通过 params 传入，不会有 SQL 注入
     sql = f"""
-        SELECT papers.arxiv_id, papers.title, chunks.section,
+        SELECT chunks.id, papers.arxiv_id, papers.title, chunks.section,
                chunks.page_start, chunks.page_end, chunks.chunk_index, chunks.content,
                chunks.embedding <=> %(query_vector)s::vector AS distance,
                chunks.kind,
