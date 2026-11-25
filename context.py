@@ -1,23 +1,41 @@
 """每一轮开始时，拼出放在当前问题前面的上下文。
 
 A 区指令和 B 区工具由 agent.py 通过 instructions、tools 参数传入；这里拼的是：
-C 论文库目录 → D2 最近几轮的原文 → 最近一轮回答引用的原文。
-D1 摘要（第 4 步）和 G 区任务状态（第 5 步）以后加在这里。
+C 论文库目录 → D1 摘要 → D2 最近几轮的原文 → 最近一轮回答引用的原文。
+D2 超过高水位时，先把最早的几轮压进摘要（懒压缩：用到时才做）。G 区任务状态（第 5 步）以后加在这里。
 """
 
 import os
 import sys
+import time
+from dataclasses import dataclass, field
 from uuid import UUID
 
 import psycopg
 from dotenv import load_dotenv
+from openai import OpenAI
 
-from conversations import ENCODING, Turn, load_answers, load_window_turns
+from conversations import ENCODING, Turn, load_answers, load_citations, load_summary, load_window_turns, save_summary
 from display import display_mapping, to_internal
+from summarizer import SummaryError, render_summary, summarize
+from tools import Citations
 
 CATALOG_MAX_TOKENS = 1000
-# D2 只算问题和回答的词元；最近一轮附带的引用原文另算
-WINDOW_MAX_TOKENS = 3000
+# D2 的高低水位，只算问题和回答的词元：超过高水位时，把最早的几轮压进摘要，直到降到低水位。
+# 这样不用每轮都写摘要（Onyx 是用到 85% 时触发，压完只留约 20%）
+WINDOW_HIGH_TOKENS = 3000
+WINDOW_LOW_TOKENS = 1500
+# 最近一轮附带的引用原文单独算，有自己的上限
+CITED_MAX_TOKENS = 2000
+
+
+@dataclass
+class History:
+    messages: list[dict]  # 放在当前问题前面的消息
+    turn_index: int  # 当前是第几轮
+    compressed: list[int] = field(default_factory=list)  # 这一轮开始时新压进摘要的轮次
+    summary_seconds: float = 0.0
+    summary_error: str | None = None  # 摘要失败、走了退路时的原因
 
 
 def count_tokens(text: str) -> int:
@@ -45,61 +63,99 @@ def build_catalog(conn: psycopg.Connection) -> str:
     return "\n".join(lines)
 
 
-def select_window(turns: list[Turn]) -> list[Turn]:
-    # turns 从新到旧排列。从最近一轮往前取，累计超过上限就停；最近一轮无论多长都保留。
-    # 返回时改成从旧到新，方便按顺序放进上下文
-    window = []
+def split_window(turns: list[Turn]) -> tuple[list[Turn], list[Turn]]:
+    """turns 是摘要之后的全部轮次，从新到旧。返回（留在窗口里的，要压进摘要的），都按从旧到新排列。"""
+    if sum(t.tokens for t in turns) <= WINDOW_HIGH_TOKENS:
+        return list(reversed(turns)), []
+    # 超过高水位：从最近一轮往前留，留到低水位为止；最近一轮无论多长都留
+    keep = []
     used = 0
     for turn in turns:
-        if window and used + turn.tokens > WINDOW_MAX_TOKENS:
+        if keep and used + turn.tokens > WINDOW_LOW_TOKENS:
             break
-        window.append(turn)
+        keep.append(turn)
         used += turn.tokens
-    return list(reversed(window))
+    return list(reversed(keep)), list(reversed(turns[len(keep):]))
 
 
 def format_cited(turn: Turn) -> str:
     # 最近一轮回答引用的原文：用户追问"【5】说的是什么"时，模型不用重新检索
     parts = [f"第 {turn.turn_index} 轮回答引用的原文（编号沿用，可以继续引用）："]
+    used = count_tokens(parts[0])
+    omitted = []
     for number, source in sorted(turn.citations.items(), key=lambda item: int(item[0])):
-        parts.append(f"【{number}】{source['title']} ({source['arxiv_id']}) · {source['section']}\n{source['content']}")
+        part = f"【{number}】{source['title']} ({source['arxiv_id']}) · {source['section']}\n{source['content']}"
+        if len(parts) > 1 and used + count_tokens(part) > CITED_MAX_TOKENS:
+            omitted.append(number)
+            continue
+        parts.append(part)
+        used += count_tokens(part)
+    if omitted:
+        parts.append(f"（编号 {'、'.join(omitted)} 的原文超出了长度上限，没有放进来）")
     return "\n\n".join(parts)
 
 
 def build_history(
-    conn: psycopg.Connection, conversation_id: UUID | None, mapping: dict[int, int]
-) -> tuple[list[dict], int]:
-    """返回（放在当前问题前面的消息列表，当前是第几轮）。mapping 是到上一轮为止的显示编号。"""
+    conn: psycopg.Connection,
+    client: OpenAI | None,
+    conversation_id: UUID | None,
+    mapping: dict[int, int],
+    citations: Citations,
+    compress: bool = True,
+) -> History:
+    """mapping 是到上一轮为止的显示编号；citations 是这个对话的编号表。compress=False 只预览、不调用模型。"""
     messages = [{"role": "developer", "content": build_catalog(conn)}]
-    turns = load_window_turns(conn, conversation_id) if conversation_id else []
-    if not turns:
-        return messages, 1
+    if conversation_id is None:
+        return History(messages, 1)
 
-    window = select_window(turns)
-    first = window[0].turn_index
-    if first > 1:
-        # 让模型知道前面还有内容，只是没放进来（第 4 步以后由摘要补上）
-        messages.append({"role": "developer", "content": f"第 1–{first - 1} 轮的内容没有放进上下文。"})
-    for turn in window:
+    summary, through = load_summary(conn, conversation_id)
+    turns = load_window_turns(conn, conversation_id)
+    history = History(messages, (turns[0].turn_index if turns else through) + 1)
+
+    keep, older = split_window(turns)
+    if older and compress:
+        start = time.perf_counter()
+        try:
+            summary = summarize(client, summary, older, mapping, set(citations.sources))
+            through = older[-1].turn_index
+            save_summary(conn, conversation_id, summary, through)
+            history.compressed = [t.turn_index for t in older]
+        except SummaryError as e:
+            # 退路：这几轮先移出窗口，摘要不更新；原文还在数据库里，下一轮再试
+            history.summary_error = str(e)
+        history.summary_seconds = time.perf_counter() - start
+
+    if summary:
+        messages.append({"role": "developer", "content": render_summary(summary, through)})
+    if keep and keep[0].turn_index > through + 1:
+        # 有几轮既不在摘要里、也不在窗口里（摘要失败或只是预览），让模型知道它们存在
+        messages.append(
+            {"role": "developer", "content": f"第 {through + 1}–{keep[0].turn_index - 1} 轮的内容暂时没有放进上下文。"}
+        )
+    for turn in keep:
         # 数据库里存的是用户的原始输入，其中的【k】是显示编号，换回内部编号
         question = to_internal(turn.question, mapping)
         # 只给用户消息标轮次：给助手消息也标的话，模型容易模仿，在自己的回答开头也写上"[第 n 轮]"
         messages.append({"role": "user", "content": f"[第 {turn.turn_index} 轮] {question}"})
         messages.append({"role": "assistant", "content": turn.answer})
-    if window[-1].citations:
-        messages.append({"role": "developer", "content": format_cited(window[-1])})
-    return messages, turns[0].turn_index + 1
+    if keep and keep[-1].citations:
+        messages.append({"role": "developer", "content": format_cited(keep[-1])})
+    return history
 
 
 if __name__ == "__main__":
-    # 打印某个对话下一轮会拼出的上下文，看看模型实际看到了什么
+    # 预览某个对话下一轮会拼出的上下文（不调用模型、不压缩），看看模型实际看到了什么
     # 用法：uv run python context.py [对话 id]，不给 id 表示新对话
     load_dotenv()
     conversation_id = UUID(sys.argv[1]) if len(sys.argv) > 1 else None
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
-        mapping = display_mapping(load_answers(conn, conversation_id)) if conversation_id else {}
-        messages, turn_index = build_history(conn, conversation_id, mapping)
-    print(f"下一轮是第 {turn_index} 轮，当前问题前面有 {len(messages)} 条消息")
-    for message in messages:
-        print(f"\n--- {message['role']}  {count_tokens(message['content'])} 词元")
-        print(message["content"][:300])
+        if conversation_id:
+            mapping = display_mapping(load_answers(conn, conversation_id))
+            citations = load_citations(conn, conversation_id)
+        else:
+            mapping, citations = {}, Citations()
+        history = build_history(conn, None, conversation_id, mapping, citations, compress=False)
+    print(f"对话 {conversation_id}：下一轮是第 {history.turn_index} 轮，当前问题前面有 {len(history.messages)} 条消息")
+    for message in history.messages:
+        print(f"\n{'─' * 10} {message['role']} · {count_tokens(message['content'])} 词元 {'─' * 10}")
+        print(message["content"])

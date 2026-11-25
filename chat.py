@@ -1,0 +1,104 @@
+"""一轮问答的完整流程：读历史 → 拼上下文（需要时先压缩）→ 跑 agent → 写入 → 换成显示编号。
+
+网页接口（main.py）和命令行对话（本文件的 __main__）共用 ask 这一个函数。
+"""
+
+import argparse
+import os
+from uuid import UUID
+
+import psycopg
+from dotenv import load_dotenv
+from openai import OpenAI
+
+import context
+from agent import run_turn
+from context import build_history
+from conversations import conversation_exists, load_answers, load_citations, save_turn
+from display import display_mapping, to_display, to_internal
+from tools import Citations
+
+
+class ConversationNotFound(Exception):
+    pass
+
+
+def ask(conn: psycopg.Connection, client: OpenAI, conversation_id: UUID | None, question: str) -> dict:
+    if conversation_id is None:
+        citations, answers = Citations(), []
+    elif conversation_exists(conn, conversation_id):
+        citations, answers = load_citations(conn, conversation_id), load_answers(conn, conversation_id)
+    else:
+        raise ConversationNotFound(conversation_id)
+
+    mapping = display_mapping(answers)  # 到上一轮为止：内部编号 -> 显示编号
+    history = build_history(conn, client, conversation_id, mapping, citations)
+    # 发给模型的问题：用户写的【k】换回内部编号，再带上轮次标记；存进数据库的是用户的原始输入
+    internal_question = to_internal(question, mapping)
+    result = run_turn(
+        conn, client, f"[第 {history.turn_index} 轮] {internal_question}", citations=citations, history=history.messages
+    )
+    # 回答生成之后才写库：中途出错时不会留下一个只有问题、没有回答的对话
+    conversation_id, turn_index = save_turn(conn, conversation_id, question, result.answer, result.cited)
+
+    # 给用户看的回答和引用列表：换成显示编号（加上这一轮新引用的来源），引用列表按显示编号排列
+    mapping = display_mapping(answers + [result.answer])
+    return {
+        "conversation_id": conversation_id,
+        "turn_index": turn_index,
+        "question": question,
+        "answer": to_display(result.answer, mapping),
+        # 回答里用到的来源，前端用 link 跳到 arXiv 原文的对应位置
+        "citations": [
+            {"number": mapping[n], "arxiv_id": s.arxiv_id, "title": s.title, "section": s.section, "link": s.link}
+            for n, s in sorted(result.cited.items(), key=lambda item: mapping[item[0]])
+        ],
+        "steps": len(result.steps),
+        # 每一步调用了哪些工具：方便排查，以后前端也可以显示"正在检索……"
+        "tool_calls": [call for step in result.steps for call in step.tool_calls],
+        "seconds": round(result.seconds + history.summary_seconds, 1),
+        "compressed_turns": history.compressed,
+        "summary_seconds": round(history.summary_seconds, 1),
+        "summary_error": history.summary_error,
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="在命令行里连续对话，每轮显示引用、工具调用、耗时和摘要情况")
+    parser.add_argument("--conversation", type=UUID, help="接着一个已有的对话")
+    parser.add_argument("--small-window", action="store_true", help="测试用：窗口高低水位改成 800 / 400，几轮就能触发摘要")
+    args = parser.parse_args()
+    if args.small_window:
+        context.WINDOW_HIGH_TOKENS, context.WINDOW_LOW_TOKENS = 800, 400
+
+    load_dotenv()
+    conversation_id = args.conversation
+    client = OpenAI()
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
+        while True:
+            try:
+                question = input("\n你：").strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if question in ("exit", "quit", "退出"):
+                break
+            if not question:
+                continue
+            r = ask(conn, client, conversation_id, question)
+            conversation_id = r["conversation_id"]
+            print(f"\n{'─' * 20} 第 {r['turn_index']} 轮 · {r['steps']} 步 · {r['seconds']} 秒 {'─' * 20}")
+            if r["compressed_turns"]:
+                turns = "、".join(str(t) for t in r["compressed_turns"])
+                print(f"[摘要] 回答之前，先把第 {turns} 轮压进了摘要，用时 {r['summary_seconds']} 秒")
+            if r["summary_error"]:
+                print(f"[摘要失败，走了退路] {r['summary_error']}")
+            print(f"\n助手：\n{r['answer']}")
+            if r["citations"]:
+                print("\n引用：")
+                for c in r["citations"]:
+                    print(f"  【{c['number']}】{c['title']} · {c['section']}")
+            if r["tool_calls"]:
+                print("\n工具调用：")
+                for call in r["tool_calls"]:
+                    print(f"  {call}")
+    print(f"\n对话 id：{conversation_id}")

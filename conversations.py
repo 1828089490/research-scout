@@ -51,6 +51,25 @@ def load_answers(conn: psycopg.Connection, conversation_id: UUID) -> list[str]:
     return [row[0] for row in rows]
 
 
+def load_summary(conn: psycopg.Connection, conversation_id: UUID) -> tuple[dict | None, int]:
+    # 返回（摘要，摘要覆盖到第几轮）；还没有摘要时是 (None, 0)
+    row = conn.execute(
+        "SELECT summary, summary_through_turn FROM conversations WHERE id = %s", (conversation_id,)
+    ).fetchone()
+    return row[0], row[1]
+
+
+def save_summary(conn: psycopg.Connection, conversation_id: UUID, summary: dict, through_turn: int) -> None:
+    # 只允许往前推：同一个对话同时来了两个请求、都做了压缩时，较旧的那份不会覆盖较新的
+    conn.execute(
+        """
+        UPDATE conversations SET summary = %s, summary_through_turn = %s
+        WHERE id = %s AND summary_through_turn < %s
+        """,
+        (Jsonb(summary), through_turn, conversation_id, through_turn),
+    )
+
+
 def load_window_turns(conn: psycopg.Connection, conversation_id: UUID, limit: int = 50) -> list[Turn]:
     # 摘要还没有覆盖到的轮次，从新到旧排列；滑动窗口从这里面挑
     rows = conn.execute(
