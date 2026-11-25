@@ -109,13 +109,13 @@ SEARCH_LIBRARY = {
     "name": "search_library",
     "description": (
         "在本地论文库里按语义检索论文原文，返回最相关的 5 个块，每块带引用编号。"
-        "论文库里的论文都是英文的，query 请用英文写。"
+        "论文库里的论文都是英文的，query 请用英文写，写成一句完整的问题或陈述，不要堆砌关键词。"
         "已经知道要查哪几篇论文时，把编号填进 arxiv_ids，只在这些论文里搜；否则填 null，搜整个库。"
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "query": {"type": "string", "description": "英文检索语句，描述要找的内容"},
+            "query": {"type": "string", "description": "一句完整的英文问题或陈述，如 How does FLARE decide when to retrieve?"},
             "arxiv_ids": {
                 "type": ["array", "null"],
                 "items": {"type": "string"},

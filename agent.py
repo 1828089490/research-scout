@@ -1,0 +1,167 @@
+"""一轮问答的执行循环（ReAct）：调用模型 → 执行工具 → 把结果交回模型，直到模型给出回答。
+
+所有和 OpenAI Responses API 格式有关的代码都在这个文件里；以后换成别家的模型，只需要改这里。
+"""
+
+import argparse
+import os
+import re
+import time
+from dataclasses import dataclass
+
+import psycopg
+from dotenv import load_dotenv
+from openai import OpenAI
+
+from tools import TOOL_SPECS, Citations, Source, ToolContext, execute_tool
+
+MAX_STEPS = 6  # 一轮最多调用 6 次模型，和 Onyx 的 MAX_LLM_CYCLES 一致
+DEFAULT_REASONING_EFFORT = "low"  # 实测 medium 一轮 17.6 秒、low 8.4 秒，回答质量相近；第 7 步用评测集再确认
+
+# A 区：指令
+INSTRUCTIONS = """你是 research-scout，一个帮助用户调研学术论文的助手。用户的论文库里收录了一批 arXiv 论文的全文。
+
+工作方式：
+- 先用工具查资料，再回答。论文库里的论文都是英文的，检索语句用英文写。
+- 对比多篇论文时，按论文分别检索：每次检索的 arxiv_ids 只填一篇，不要指望一次检索同时覆盖几篇论文。
+- 检索到的段落不够完整时，用 read_section 读整节。
+- 不要重复做同样的检索。
+
+回答要求：
+- 用用户提问的语言回答。
+- 来自论文的每个说法，都在句末标注引用编号，格式是【n】，n 是工具结果里的 citation。只能使用工具结果里出现过的编号，不能编造。一个说法有多个来源时写成【1】【3】。
+- 答案在图或表里时，说明是哪张图或哪张表，并标注它的编号。
+- 资料不足以回答时，直接说明还缺什么。可以补充常识性的背景，但要说明这部分不是来自论文库，也不标编号。"""
+
+LAST_STEP_REMINDER = "已经到了本轮的最后一步，不能再调用工具。请根据上面已经拿到的资料回答；资料不够的地方，直接说明还缺什么。"
+
+# 转换成 Responses API 要求的工具格式。strict=True：模型给出的参数一定符合 JSON Schema
+RESPONSES_TOOLS = [{"type": "function", "strict": True, **spec} for spec in TOOL_SPECS]
+
+CITATION_PATTERN = re.compile(r"【(\d+)】")
+
+
+@dataclass
+class StepLog:
+    step: int
+    seconds: float
+    input_tokens: int
+    cached_tokens: int  # 输入里命中 prompt caching 的部分，价格更低、速度更快
+    output_tokens: int
+    reasoning_tokens: int  # 输出里用于推理的部分，用户看不到，但要计费、要花时间
+    tool_calls: list[str]
+
+
+@dataclass
+class TurnResult:
+    answer: str
+    cited: dict[int, Source]  # 回答里实际用到的编号 -> 来源
+    invalid_citations: list[int]  # 回答里出现、但工具从没返回过的编号，说明模型编造了引用
+    steps: list[StepLog]
+    seconds: float
+
+
+def call_model(client: OpenAI, model: str, items: list, effort: str, last_step: bool):
+    return client.responses.create(
+        model=model,
+        instructions=INSTRUCTIONS,
+        input=items,
+        tools=RESPONSES_TOOLS,
+        # 最后一步禁止调用工具，逼模型给出回答
+        tool_choice="none" if last_step else "auto",
+        reasoning={"effort": effort},
+        # 不在 OpenAI 那边保存对话：上下文由我们自己拼
+        store=False,
+        # 要求返回加密的推理内容（"信封"），下一步原样传回，模型就能看到自己之前的思考
+        include=["reasoning.encrypted_content"],
+    )
+
+
+def log_step(step: int, seconds: float, response, calls: list) -> StepLog:
+    usage = response.usage
+    return StepLog(
+        step=step,
+        seconds=seconds,
+        input_tokens=usage.input_tokens,
+        cached_tokens=usage.input_tokens_details.cached_tokens,
+        output_tokens=usage.output_tokens,
+        reasoning_tokens=usage.output_tokens_details.reasoning_tokens,
+        tool_calls=[f"{call.name}({call.arguments})" for call in calls],
+    )
+
+
+def finish(response, citations: Citations, steps: list[StepLog], turn_start: float) -> TurnResult:
+    answer = response.output_text
+    if not answer.strip():
+        # 比如输出长度用完、被截断。这不是模型能自己改正的问题，交给上层处理
+        raise RuntimeError(f"模型没有给出回答（status = {response.status}）")
+    numbers = list(dict.fromkeys(int(n) for n in CITATION_PATTERN.findall(answer)))
+    return TurnResult(
+        answer=answer,
+        cited={n: citations.sources[n] for n in numbers if n in citations.sources},
+        invalid_citations=[n for n in numbers if n not in citations.sources],
+        steps=steps,
+        seconds=time.perf_counter() - turn_start,
+    )
+
+
+def run_turn(
+    conn: psycopg.Connection, client: OpenAI, question: str, effort: str = DEFAULT_REASONING_EFFORT
+) -> TurnResult:
+    model = os.environ["OPENAI_MODEL"]
+    citations = Citations()
+    ctx = ToolContext(conn, client, citations)
+    items: list = [{"role": "user", "content": question}]  # 这一轮发给模型的全部内容，每一步往后追加
+    steps = []
+    turn_start = time.perf_counter()
+
+    for step in range(1, MAX_STEPS + 1):
+        last_step = step == MAX_STEPS
+        if last_step:
+            items.append({"role": "developer", "content": LAST_STEP_REMINDER})
+        start = time.perf_counter()
+        response = call_model(client, model, items, effort, last_step)
+        seconds = time.perf_counter() - start
+
+        # 模型这一步的全部输出（推理 + 工具调用）原样放回列表，下一步一起发回去。
+        # 推理和紧跟它的工具调用是成对的，少了哪一个 API 都会报错
+        items.extend(response.output)
+        calls = [item for item in response.output if item.type == "function_call"]
+        steps.append(log_step(step, seconds, response, calls))
+
+        if not calls:
+            return finish(response, citations, steps, turn_start)
+
+        # 一步里可能同时发起几个工具调用（比如对比两篇论文时各搜一次），逐个执行
+        for call in calls:
+            output = execute_tool(ctx, call.name, call.arguments)
+            items.append({"type": "function_call_output", "call_id": call.call_id, "output": output})
+
+    # 最后一步 tool_choice="none"，模型不会再调用工具，正常情况下走不到这里
+    raise RuntimeError(f"{MAX_STEPS} 步之后模型仍在调用工具")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="在命令行里跑一轮问答，打印每一步的工具调用和耗时")
+    parser.add_argument("question")
+    parser.add_argument("--effort", default=DEFAULT_REASONING_EFFORT, choices=["minimal", "low", "medium", "high"])
+    args = parser.parse_args()
+
+    load_dotenv()
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
+        result = run_turn(conn, OpenAI(), args.question, args.effort)
+
+    for s in result.steps:
+        print(
+            f"第 {s.step} 步  {s.seconds:5.1f} 秒  输入 {s.input_tokens}（缓存 {s.cached_tokens}）"
+            f"  输出 {s.output_tokens}（推理 {s.reasoning_tokens}）"
+        )
+        for call in s.tool_calls:
+            print(f"    -> {call}")
+    print(f"\n共 {len(result.steps)} 步，{result.seconds:.1f} 秒\n")
+    print(result.answer)
+    print("\n引用：")
+    for number, source in result.cited.items():
+        print(f"【{number}】{source.title} ({source.arxiv_id})  {source.section}  {source.link or ''}")
+    if result.invalid_citations:
+        print("警告：回答里有工具没返回过的编号：", result.invalid_citations)
