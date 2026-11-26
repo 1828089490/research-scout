@@ -17,7 +17,7 @@ from agent import run_turn
 from context import build_history
 from conversations import conversation_exists, load_answers, load_citations, load_summary, save_turn
 from display import display_mapping, to_display, to_internal
-from tools import Citations
+from tools import Citations, ConversationInfo
 
 
 class ConversationNotFound(Exception):
@@ -36,8 +36,18 @@ def ask(conn: psycopg.Connection, client: OpenAI, conversation_id: UUID | None, 
     history = build_history(conn, client, conversation_id, mapping, citations)
     # 发给模型的问题：用户写的【k】换回内部编号，再带上轮次标记；存进数据库的是用户的原始输入
     internal_question = to_internal(question, mapping)
+    conversation = (
+        ConversationInfo(conversation_id, history.turn_index, set(history.window_turns), mapping)
+        if conversation_id
+        else None
+    )
     result = run_turn(
-        conn, client, f"[第 {history.turn_index} 轮] {internal_question}", citations=citations, history=history.messages
+        conn,
+        client,
+        f"[第 {history.turn_index} 轮] {internal_question}",
+        citations=citations,
+        history=history.messages,
+        conversation=conversation,
     )
     # 回答生成之后才写库：中途出错时不会留下一个只有问题、没有回答的对话
     conversation_id, turn_index = save_turn(conn, conversation_id, question, result.answer, result.cited)

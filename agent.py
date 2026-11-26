@@ -14,7 +14,7 @@ import psycopg
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from tools import TOOL_SPECS, Citations, Source, ToolContext, execute_tool
+from tools import TOOL_SPECS, Citations, ConversationInfo, Source, ToolContext, execute_tool
 
 MAX_STEPS = 6  # 一轮最多调用 6 次模型，和 Onyx 的 MAX_LLM_CYCLES 一致
 DEFAULT_REASONING_EFFORT = "low"  # 实测 medium 一轮 17.6 秒、low 8.4 秒，回答质量相近；第 7 步用评测集再确认
@@ -27,6 +27,7 @@ INSTRUCTIONS = """你是 research-scout，一个帮助用户调研学术论文�
 - 先用工具查资料，再回答。论文库里的论文都是英文的，检索语句用英文写。
 - 对比多篇论文时，按论文分别检索：每次检索的 arxiv_ids 只填一篇，不要指望一次检索同时覆盖几篇论文。
 - 检索到的段落不够完整时，用 read_section 读整节。
+- 摘要里只有要点。用户问到已经压进摘要的内容的细节时，先在摘要里找到是哪几轮，再用 read_turns 读原文，不要凭摘要猜。用户说"你之前给的表""你之前说的"这类对话本身的内容，论文库里查不到，不要用 search_library 去找；拿不准是哪一轮时，先读几轮候选，读完还确定不了再问用户。
 - 不要重复做同样的检索。
 - 用户用"它""这个"等指代前面说过的内容时，结合对话历史来理解。
 
@@ -116,16 +117,18 @@ def run_turn(
     effort: str = DEFAULT_REASONING_EFFORT,
     citations: Citations | None = None,
     history: list | None = None,
+    conversation: ConversationInfo | None = None,
 ) -> TurnResult:
     """跑一轮问答。
 
     citations：这个对话以前各轮的编号表；不传表示新对话，编号从 1 开始。
     history：放在当前问题前面的消息（论文库目录、摘要、最近几轮、引用的原文），由 context.py 拼好。
+    conversation：read_turns 要用的对话信息；新对话不传。
     """
     model = os.environ["OPENAI_MODEL"]
     if citations is None:
         citations = Citations()
-    ctx = ToolContext(conn, client, citations)
+    ctx = ToolContext(conn, client, citations, conversation)
     # 这一轮发给模型的全部内容：历史 + 当前问题，之后每一步往后追加
     items: list = [*(history or []), {"role": "user", "content": question}]
     steps = []

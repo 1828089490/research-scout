@@ -8,16 +8,23 @@ import inspect
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from uuid import UUID
 
 import psycopg
+import tiktoken
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from display import to_internal
 from embedder import build_headings, section_path
 from search import LINK_SQL, search_library
 
 READ_SECTION_MAX_TOKENS = 3000
+READ_TURNS_MAX_TOKENS = 3000
+READ_TURNS_MAX_COUNT = 3  # 一次最多读几轮
+# 和 conversations.py 一样用 cl100k_base 估算词元（这里不能直接 import conversations：它反过来 import 本文件）
+ENCODING = tiktoken.get_encoding("cl100k_base")
 # 章节编号：数字（3、3.2.1）或附录字母（A、B.1），后面必须是空格或结尾，
 # 所以 "Abstract"、"References" 不会被当成附录编号
 SECTION_NUMBER = re.compile(r"^([A-Z]|\d+)(\.\d+)*(?= |$)")
@@ -66,12 +73,22 @@ class Citations:
 
 
 @dataclass
+class ConversationInfo:
+    # read_turns 要知道的对话信息；新对话（第 1 轮）没有这些，ToolContext 里是 None
+    id: UUID
+    current_turn: int  # 当前是第几轮
+    window_turns: set[int] = field(default_factory=set)  # 原文已经在上下文里的轮次（D2 窗口）
+    mapping: dict[int, int] = field(default_factory=dict)  # 内部编号 -> 显示编号，把用户问题里的【k】换回内部编号
+
+
+@dataclass
 class ToolContext:
     # 执行工具需要用到的东西。conn 要用 autocommit=True 打开：
     # 否则一条 SQL 出错后整个事务进入失败状态，这一轮后面的查询会全部报错
     conn: psycopg.Connection
     client: OpenAI
     citations: Citations
+    conversation: ConversationInfo | None = None
 
 
 def normalize_arxiv_id(arxiv_id: str) -> str:
@@ -115,7 +132,7 @@ def load_headings(conn: psycopg.Connection, arxiv_ids: list[str]) -> dict[str, d
 SEARCH_LIBRARY = {
     "name": "search_library",
     "description": (
-        "在本地论文库里按语义检索论文原文，返回最相关的 5 个块，每块带引用编号。"
+        "在本地论文库里按语义检索论文原文，返回最相关的 5 个块，每块带引用编号。只能查到论文里的内容，查不到我们对话里说过的话。"
         "论文库里的论文都是英文的，query 请用英文写，写成一句完整的问题或陈述，不要堆砌关键词。"
         "已经知道要查哪几篇论文时，把编号填进 arxiv_ids，只在这些论文里搜；否则填 null，搜整个库。"
     ),
@@ -259,12 +276,128 @@ def run_read_section(ctx: ToolContext, arxiv_id: str, section: str) -> dict:
     return result
 
 
+# ---------- read_turns ----------
+
+READ_TURNS = {
+    "name": "read_turns",
+    "description": (
+        "读这个对话早期轮次的原文：用户当时的问题、当时的回答，以及回答引用的块的原文（编号沿用，可以继续引用）。"
+        "对话本身的内容（你之前给过的表格、列表、结论，用户之前问过什么）只存在于对话记录里，论文库里查不到，要用这个工具读。"
+        "压进摘要的轮次只剩要点：先在摘要里找到相关的轮次号再读；拿不准是哪一轮时，可以一次读几轮候选。"
+        f"上面对话里已经有原文的轮次不用读。一次最多 {READ_TURNS_MAX_COUNT} 轮，最多约 {READ_TURNS_MAX_TOKENS:,} 词元。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "turns": {"type": "array", "items": {"type": "integer"}, "description": "要读的轮次号，如 [2] 或 [1, 3]"},
+        },
+        "required": ["turns"],
+        "additionalProperties": False,
+    },
+}
+
+
+def count_tokens(text: str) -> int:
+    return len(ENCODING.encode(text))
+
+
+def pick_turns(requested: list[int], info: ConversationInfo) -> dict:
+    """决定读哪几轮。返回 to_read（要读的）、in_context（原文已在上下文里）、missing（不存在）、over_limit（超出一次的上限）。"""
+    wanted = sorted(set(requested))
+    exists = [t for t in wanted if 1 <= t < info.current_turn]
+    to_read = [t for t in exists if t not in info.window_turns]
+    return {
+        "to_read": to_read[:READ_TURNS_MAX_COUNT],
+        "in_context": [t for t in exists if t in info.window_turns],
+        "missing": [t for t in wanted if t not in exists],
+        "over_limit": to_read[READ_TURNS_MAX_COUNT:],
+    }
+
+
+def format_turns(rows: list[tuple], mapping: dict[int, int], budget: int = READ_TURNS_MAX_TOKENS) -> dict:
+    """rows：[(轮次号, 问题, 回答, 引用快照)]，按轮次从早到晚。先放问答，再在剩余预算里放被引用块的原文。"""
+    turns, used, omitted_turns = [], 0, []
+    for turn_index, question, answer, _ in rows:
+        # 数据库里存的是用户的原始输入，其中的【k】是显示编号，换回内部编号；回答里本来就是内部编号
+        item = {"turn": turn_index, "question": to_internal(question, mapping), "answer": answer, "sources": []}
+        size = count_tokens(item["question"]) + count_tokens(answer)
+        if turns and used + size > budget:
+            omitted_turns.append(turn_index)
+            continue
+        turns.append(item)
+        used += size
+
+    # 被引用块的原文：同一个编号在几轮里都被引用时只放一次；放不下的记下编号
+    seen, omitted_sources = set(), []
+    citations_of = {turn_index: citations for turn_index, _, _, citations in rows}
+    for item in turns:
+        for number, source in sorted(citations_of[item["turn"]].items(), key=lambda kv: int(kv[0])):
+            number = int(number)
+            if number in seen:
+                continue
+            seen.add(number)
+            entry = {
+                "citation": number,
+                "paper": paper_label(source["title"], source["arxiv_id"]),
+                "section": source["section"],
+                "content": source["content"],
+            }
+            size = count_tokens(entry["content"])
+            if used + size > budget:
+                omitted_sources.append(number)
+                continue
+            item["sources"].append(entry)
+            used += size
+
+    result = {"turns": turns}
+    if omitted_turns:
+        result["omitted_turns"] = f"超出长度上限，第 {'、'.join(map(str, omitted_turns))} 轮没有读，需要时单独再读"
+    if omitted_sources:
+        result["omitted_sources"] = f"编号 {'、'.join(map(str, omitted_sources))} 的原文超出长度上限，没有放进来"
+    return result
+
+
+def run_read_turns(ctx: ToolContext, turns: list[int]) -> dict:
+    info = ctx.conversation
+    if info is None or info.current_turn <= 1:
+        raise ToolError("这是对话的第 1 轮，还没有以前的轮次可读")
+    if not turns:
+        raise ToolError("turns 不能为空")
+
+    picked = pick_turns(turns, info)
+    if not picked["to_read"] and not picked["in_context"]:
+        raise ToolError(f"没有第 {'、'.join(map(str, picked['missing']))} 轮。这个对话目前有第 1–{info.current_turn - 1} 轮")
+
+    result = {"turns": []}
+    if picked["to_read"]:
+        rows = ctx.conn.execute(
+            """
+            SELECT turn_index, question, answer, citations FROM turns
+            WHERE conversation_id = %s AND turn_index = ANY(%s)
+            ORDER BY turn_index
+            """,
+            (info.id, picked["to_read"]),
+        ).fetchall()
+        result = format_turns(rows, info.mapping)
+    # 能修就修：多读的、不存在的、已在上下文里的，都照常处理其余的，再告诉模型
+    if picked["in_context"]:
+        result["in_context"] = f"第 {'、'.join(map(str, picked['in_context']))} 轮的原文已经在上面的对话里，没有重复返回"
+    if picked["missing"]:
+        result["missing"] = f"没有第 {'、'.join(map(str, picked['missing']))} 轮"
+    if picked["over_limit"]:
+        result["over_limit"] = (
+            f"一次最多读 {READ_TURNS_MAX_COUNT} 轮，第 {'、'.join(map(str, picked['over_limit']))} 轮没有读，需要时再读"
+        )
+    return result
+
+
 # ---------- 工具表和统一入口 ----------
 
-TOOL_SPECS = [SEARCH_LIBRARY, READ_SECTION]
+TOOL_SPECS = [SEARCH_LIBRARY, READ_SECTION, READ_TURNS]
 RUNNERS = {
     "search_library": run_search_library,
     "read_section": run_read_section,
+    "read_turns": run_read_turns,
 }
 
 
@@ -288,8 +421,6 @@ def execute_tool(ctx: ToolContext, name: str, arguments: str) -> str:
 
 if __name__ == "__main__":
     # 不经过模型，直接调用工具，看看模型会收到什么
-    from chunker import count_tokens
-
     load_dotenv()
     calls = [
         # 编号带版本号，检验能否自动去掉

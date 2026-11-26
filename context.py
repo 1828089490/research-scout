@@ -37,6 +37,7 @@ class History:
     compressed: list[int] = field(default_factory=list)  # 这一轮开始时新压进摘要的轮次
     summary_seconds: float = 0.0
     summary_error: str | None = None  # 摘要失败、走了退路时的原因
+    window_turns: list[int] = field(default_factory=list)  # 原文放进了 D2 的轮次；read_turns 不再重复返回
 
 
 def count_tokens(text: str) -> int:
@@ -131,8 +132,12 @@ def build_history(
     if keep and keep[0].turn_index > through + 1:
         # 有几轮既不在摘要里、也不在窗口里（摘要失败或只是预览），让模型知道它们存在
         messages.append(
-            {"role": "developer", "content": f"第 {through + 1}–{keep[0].turn_index - 1} 轮的内容暂时没有放进上下文。"}
+            {
+                "role": "developer",
+                "content": f"第 {through + 1}–{keep[0].turn_index - 1} 轮的内容暂时没有放进上下文，需要时可以用 read_turns 读原文。",
+            }
         )
+    history.window_turns = [turn.turn_index for turn in keep]
     for turn in keep:
         # 数据库里存的是用户的原始输入，其中的【k】是显示编号，换回内部编号
         question = to_internal(turn.question, mapping)

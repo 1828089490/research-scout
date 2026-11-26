@@ -116,7 +116,7 @@ def turns_label(turns: list[int]) -> str:
 
 def render_summary(summary: dict, through_turn: int) -> str:
     # 放进 D1 的文字版。比直接放 JSON 省词元，模型读起来也更顺
-    lines = [f"第 1–{through_turn} 轮已经压缩成下面的摘要，括号里是轮次号："]
+    lines = [f"第 1–{through_turn} 轮已经压缩成下面的摘要，括号里是轮次号；需要细节时可以用 read_turns 按轮次号读原文："]
     # 以前存的摘要没有 requirements 这一项，用 get 兼容
     if summary.get("requirements"):
         lines.append("用户的要求（之后的回答都要遵守）：")
