@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 from embedder import build_headings, section_path
-from search import search_library
+from search import LINK_SQL, search_library
 
 READ_SECTION_MAX_TOKENS = 3000
 # 章节编号：数字（3、3.2.1）或附录字母（A、B.1），后面必须是空格或结尾，
@@ -215,9 +215,9 @@ def run_read_section(ctx: ToolContext, arxiv_id: str, section: str) -> dict:
     arxiv_id = normalize_arxiv_id(arxiv_id)
     # 一篇论文最多几百个块，全部取出来在 Python 里筛选，比在 SQL 里写章节匹配简单
     rows = ctx.conn.execute(
-        """
+        f"""
         SELECT chunks.id, papers.title, chunks.section, chunks.kind, chunks.content,
-               chunks.token_count, papers.html_url || '#' || chunks.anchor AS link
+               chunks.token_count, {LINK_SQL} AS link
         FROM chunks
         JOIN papers ON papers.id = chunks.paper_id
         WHERE papers.arxiv_id = %s AND papers.ingest_status = 'ready'

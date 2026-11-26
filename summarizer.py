@@ -12,7 +12,7 @@ import psycopg
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from conversations import ENCODING, Turn, load_answers, load_citations, load_window_turns
+from conversations import ENCODING, Turn, load_answers, load_citations, load_summary, load_window_turns
 from display import display_mapping, to_internal
 
 # D1 的上限。长度不靠模型控制（实测它数不准词元，要求"不超过 400 词元"时两次都写到了 500 多），
@@ -26,6 +26,16 @@ SUMMARY_TIMEOUT_SECONDS = 60
 SCHEMA = {
     "type": "object",
     "properties": {
+        # 用户提出、对之后的回答仍然有效的要求。还在窗口里时模型直接读原文，滑出窗口后靠这里保留
+        "requirements": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}, "turn": {"type": "integer"}},
+                "required": ["text", "turn"],
+                "additionalProperties": False,
+            },
+        },
         "topics": {
             "type": "array",
             "items": {
@@ -72,7 +82,7 @@ SCHEMA = {
         },
         "open_questions": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["topics", "papers", "conclusions", "corrections", "open_questions"],
+    "required": ["requirements", "topics", "papers", "conclusions", "corrections", "open_questions"],
     "additionalProperties": False,
 }
 
@@ -83,9 +93,12 @@ INSTRUCTIONS = """你负责维护一个论文调研对话的摘要。输入是�
 - 被更正的结论直接替换成正确的说法，并把"更正"这件事记进 corrections。
 - 丢掉寒暄、闲聊和走不通的尝试。不要添加输入里没有的事实。
 - 引用编号和轮次号原样保留：结论用到的【n】只写进 citations（只写数字），text 里不要写【n】；轮次号写进 turns 或 turn。
-- papers 的 arxiv_id 和 title 只能照抄输入里"引用的来源"给出的论文编号和标题，不要填引用编号。
+- papers 的 arxiv_id 和 title 只能照抄输入里"引用的来源"给出的论文编号和标题，不要填引用编号。每篇论文只写一条，turns 写所有涉及它的轮次。
 - 每轮最多记两三条结论，每条一两句话，只记结论本身；推导过程、公式、图表在哪里这类细节不用记，需要时可以按轮次号去读原文。
-- 用户提出的要求和约束不用写进摘要，它们另有地方保存。
+- requirements 记用户提出的、对之后的回答仍然有效的要求，比如回答的长度、格式、语言、检索的范围。text 尽量用用户的原话，turn 写用户提出它的那一轮。
+- 只针对某一个问题的要求（比如"这次给我一张对比表"），那一轮答完就结束了，不记进 requirements。
+- 用户后来取消的要求，从 requirements 里删掉；改了的，换成新的说法，turn 改成最新那一轮。
+- requirements 只记用户自己提出的要求，不记助手的建议。
 - 每条结论不超过 60 个字，整份摘要尽量控制在 600 字以内：越早的话题写得越粗，最后可以只剩"话题 + 轮次号"。
 - 用简体中文。"""
 
@@ -104,6 +117,10 @@ def turns_label(turns: list[int]) -> str:
 def render_summary(summary: dict, through_turn: int) -> str:
     # 放进 D1 的文字版。比直接放 JSON 省词元，模型读起来也更顺
     lines = [f"第 1–{through_turn} 轮已经压缩成下面的摘要，括号里是轮次号："]
+    # 以前存的摘要没有 requirements 这一项，用 get 兼容
+    if summary.get("requirements"):
+        lines.append("用户的要求（之后的回答都要遵守）：")
+        lines += [f"- {r['text']}（第 {r['turn']} 轮）" for r in summary["requirements"]]
     if summary["topics"]:
         lines.append("话题：")
         lines += [f"- {t['title']}（{turns_label(t['turns'])}）" for t in summary["topics"]]
@@ -147,6 +164,16 @@ def known_papers(old_summary: dict | None, turns: list[Turn]) -> dict[str, str]:
     return papers
 
 
+def merge_papers(entries: list[dict], titles: dict[str, str]) -> list[dict]:
+    # 同一篇论文只留一条，标题由程序按论文编号填写，轮次号合并。
+    # 模型常把"论文 · 章节"当成不同条目各写一条，换成论文标题后就重复了（实测 3 篇论文写了 10 条，占掉摘要上限的三成）
+    merged: dict[str, dict] = {}
+    for p in entries:
+        entry = merged.setdefault(p["arxiv_id"], {"arxiv_id": p["arxiv_id"], "title": titles[p["arxiv_id"]], "turns": []})
+        entry["turns"] = sorted(set(entry["turns"]) | set(p["turns"]))
+    return list(merged.values())
+
+
 def summary_tokens(summary: dict, through_turn: int) -> int:
     return len(ENCODING.encode(render_summary(summary, through_turn)))
 
@@ -164,7 +191,8 @@ def validate(summary: dict, valid_numbers: set[int], max_turn: int, papers: dict
     # 结构由 strict 模式保证，这里检查结构保证不了的内容。长度不在这里查，由 fit_to_budget 处理
     problems = []
     turn_refs = (
-        [t for x in summary["topics"] for t in x["turns"]]
+        [x["turn"] for x in summary.get("requirements", [])]
+        + [t for x in summary["topics"] for t in x["turns"]]
         + [t for x in summary["papers"] for t in x["turns"]]
         + [x["turn"] for x in summary["conclusions"]]
         + [x["turn"] for x in summary["corrections"]]
@@ -227,9 +255,8 @@ def summarize(
         if on_attempt:
             on_attempt(attempt, render_summary(summary, max_turn), problems)
         if not problems:
-            # 标题由程序按论文编号填写：模型照抄时容易把章节名也抄进去
-            for paper in summary["papers"]:
-                paper["title"] = papers[paper["arxiv_id"]]
+            # 标题由程序按论文编号填写（模型照抄时容易把章节名也抄进去），同一篇论文合并成一条
+            summary["papers"] = merge_papers(summary["papers"], papers)
             # 编号只放在 citations 里，渲染时统一加在句末；模型若在正文里也写了，去掉，免得出现两遍
             for conclusion in summary["conclusions"]:
                 conclusion["text"] = CITATION_MARK.sub("", conclusion["text"]).strip()
@@ -238,7 +265,8 @@ def summarize(
 
 
 if __name__ == "__main__":
-    # 排查用：对某个对话的第 1–k 轮试做一次摘要，打印每次尝试的输出和校验结果。不写数据库
+    # 排查用：模拟下一次压缩，把已存的摘要和还没压缩的轮次（到第 k 轮为止）合并一次，
+    # 打印每次尝试的输出和校验结果。和真实压缩走同一条路，但不写数据库
     # 用法：uv run python summarizer.py <对话 id> <k>
     load_dotenv()
     conversation_id, through = UUID(sys.argv[1]), int(sys.argv[2])
@@ -248,12 +276,21 @@ if __name__ == "__main__":
         print("校验：" + ("通过" if not problems else "；".join(problems)))
 
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
+        # 已经压进摘要的轮次不在 load_window_turns 里，所以旧摘要必须一起传进去，否则那几轮就丢了
+        old_summary, done = load_summary(conn, conversation_id)
         turns = [t for t in reversed(load_window_turns(conn, conversation_id)) if t.turn_index <= through]
         mapping = display_mapping(load_answers(conn, conversation_id))
         valid_numbers = set(load_citations(conn, conversation_id).sources)
-    print(f"压缩第 1–{through} 轮，原文共 {sum(t.tokens for t in turns)} 词元，摘要上限 {SUMMARY_MAX_TOKENS} 词元")
+    if not turns:
+        sys.exit(f"第 {through} 轮之前都已经压进摘要了（摘要覆盖到第 {done} 轮）")
+    if old_summary:
+        print(f"{'─' * 10} 已存的旧摘要 {'─' * 10}\n{render_summary(old_summary, done)}\n")
+    print(
+        f"把第 {turns[0].turn_index}–{through} 轮合并进摘要，原文共 {sum(t.tokens for t in turns)} 词元，"
+        f"摘要上限 {SUMMARY_MAX_TOKENS} 词元"
+    )
     try:
-        summary = summarize(OpenAI(), None, turns, mapping, valid_numbers, on_attempt=show)
+        summary = summarize(OpenAI(), old_summary, turns, mapping, valid_numbers, on_attempt=show)
         print(f"\n{'─' * 10} 最终保存的摘要：{summary_tokens(summary, through)} 词元 {'─' * 10}")
         print(render_summary(summary, through))
     except SummaryError as e:

@@ -4,6 +4,7 @@
 """
 
 import argparse
+import json
 import os
 import re
 import time
@@ -22,6 +23,7 @@ DEFAULT_REASONING_EFFORT = "low"  # 实测 medium 一轮 17.6 秒、low 8.4 秒�
 INSTRUCTIONS = """你是 research-scout，一个帮助用户调研学术论文的助手。用户的论文库里收录了一批 arXiv 论文的全文。
 
 工作方式：
+- 用户在对话里提出的要求（回答的长度、格式、检索范围等），之后每一轮都要遵守，包括已经压进摘要的要求；前后说法不一致时，以后说的为准。
 - 先用工具查资料，再回答。论文库里的论文都是英文的，检索语句用英文写。
 - 对比多篇论文时，按论文分别检索：每次检索的 arxiv_ids 只填一篇，不要指望一次检索同时覆盖几篇论文。
 - 检索到的段落不够完整时，用 read_section 读整节。
@@ -118,7 +120,7 @@ def run_turn(
     """跑一轮问答。
 
     citations：这个对话以前各轮的编号表；不传表示新对话，编号从 1 开始。
-    history：放在当前问题前面的消息（论文库目录、最近几轮、引用的原文），由 context.py 拼好。
+    history：放在当前问题前面的消息（论文库目录、摘要、最近几轮、引用的原文），由 context.py 拼好。
     """
     model = os.environ["OPENAI_MODEL"]
     if citations is None:
@@ -147,8 +149,12 @@ def run_turn(
             return finish(response, citations, steps, turn_start)
 
         # 一步里可能同时发起几个工具调用（比如对比两篇论文时各搜一次），逐个执行
-        for call in calls:
+        for i, call in enumerate(calls):
             output = execute_tool(ctx, call.name, call.arguments)
+            # 工具被拒的原因也记进日志，排查时不用从结果倒推
+            result = json.loads(output)
+            if "error" in result:
+                steps[-1].tool_calls[i] += f"\n      ✗ 被拒：{result['error']}"
             items.append({"type": "function_call_output", "call_id": call.call_id, "output": output})
 
     # 最后一步 tool_choice="none"，模型不会再调用工具，正常情况下走不到这里

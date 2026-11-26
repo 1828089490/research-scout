@@ -5,6 +5,7 @@
 
 import argparse
 import os
+import sys
 from uuid import UUID
 
 import psycopg
@@ -14,7 +15,7 @@ from openai import OpenAI
 import context
 from agent import run_turn
 from context import build_history
-from conversations import conversation_exists, load_answers, load_citations, save_turn
+from conversations import conversation_exists, load_answers, load_citations, load_summary, save_turn
 from display import display_mapping, to_display, to_internal
 from tools import Citations
 
@@ -67,7 +68,26 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="在命令行里连续对话，每轮显示引用、工具调用、耗时和摘要情况")
     parser.add_argument("--conversation", type=UUID, help="接着一个已有的对话")
     parser.add_argument("--small-window", action="store_true", help="测试用：窗口高低水位改成 800 / 400，几轮就能触发摘要")
+    parser.add_argument("--log", help="把屏幕上的输出（包括你输入的问题）同时追加写进这个 UTF-8 文件")
     args = parser.parse_args()
+    if args.log:
+        # 不用 PowerShell 的管道：管道会按控制台编码转码中文，还会扣住没有换行的"你："提示
+        log_file = open(args.log, "a", encoding="utf-8")
+
+        class Tee:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def write(self, text):
+                self.stream.write(text)
+                log_file.write(text)
+                log_file.flush()
+                return len(text)
+
+            def flush(self):
+                self.stream.flush()
+
+        sys.stdout = Tee(sys.stdout)
     if args.small_window:
         context.WINDOW_HIGH_TOKENS, context.WINDOW_LOW_TOKENS = 800, 400
 
@@ -78,6 +98,8 @@ if __name__ == "__main__":
         while True:
             try:
                 question = input("\n你：").strip()
+                if args.log:
+                    log_file.write(question + "\n")  # 键盘输入不经过 stdout，单独记一笔
             except (EOFError, KeyboardInterrupt):
                 break
             if question in ("exit", "quit", "退出"):
@@ -90,6 +112,10 @@ if __name__ == "__main__":
             if r["compressed_turns"]:
                 turns = "、".join(str(t) for t in r["compressed_turns"])
                 print(f"[摘要] 回答之前，先把第 {turns} 轮压进了摘要，用时 {r['summary_seconds']} 秒")
+                # 测试用：看用户的要求压进摘要后还在不在
+                summary, _ = load_summary(conn, conversation_id)
+                requirements = summary.get("requirements", []) if summary else []
+                print("[摘要] 记下的用户要求：" + ("；".join(f"{q['text']}（第 {q['turn']} 轮）" for q in requirements) or "无"))
             if r["summary_error"]:
                 print(f"[摘要失败，走了退路] {r['summary_error']}")
             print(f"\n助手：\n{r['answer']}")
