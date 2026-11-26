@@ -11,6 +11,10 @@ DEFAULT_TOP_K = 5
 # 附录的章节编号是单个大写字母，如 "A FLARE ..."、"B.1 ..."
 # 要求字母后面紧跟空格或 ".数字"，所以不会误伤 "Abstract"、"Acknowledgements"
 APPENDIX_PATTERN = r"^[A-Z](\.[0-9]+)* "
+# 跳到原文位置的链接：HTML 解析的块用 "网页地址#位置 id"；PDF 解析的块没有这两样，
+# 退回到 "PDF 地址#page=页码"，浏览器自带的 PDF 阅读器会翻到那一页。两样都没有时为空。
+# search_library 和 read_section 共用这一段 SQL
+LINK_SQL = "COALESCE(papers.html_url || '#' || chunks.anchor, papers.pdf_url || '#page=' || chunks.page_start)"
 
 
 @dataclass
@@ -25,7 +29,7 @@ class SearchResult:
     content: str
     distance: float
     kind: str
-    link: str | None  # 跳到原文位置的链接；用 PDF 解析的论文没有
+    link: str | None  # 跳到原文位置的链接，见 LINK_SQL
 
 
 def search_library(
@@ -54,7 +58,7 @@ def search_library(
                chunks.page_start, chunks.page_end, chunks.chunk_index, chunks.content,
                chunks.embedding <=> %(query_vector)s::vector AS distance,
                chunks.kind,
-               papers.html_url || '#' || chunks.anchor AS link
+               {LINK_SQL} AS link
         FROM chunks
         JOIN papers ON papers.id = chunks.paper_id
         WHERE {" AND ".join(conditions)}
