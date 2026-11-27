@@ -51,16 +51,18 @@ def count_tokens(text: str) -> int:
 
 def build_catalog(conn: psycopg.Connection) -> str:
     # C 区：论文库里有哪些论文。模型据此知道能填哪些 arxiv_ids、库里没有的论文要去别处找
+    # 带上第一版的发表年份：用户限定了时间范围时，模型据此知道哪些论文在范围内
     rows = conn.execute(
-        "SELECT arxiv_id, title FROM papers WHERE ingest_status = 'ready' ORDER BY added_at DESC"
+        "SELECT arxiv_id, title, extract(year FROM published_at)::int FROM papers"
+        " WHERE ingest_status = 'ready' ORDER BY added_at DESC"
     ).fetchall()
     if not rows:
         return "论文库目前是空的。"
     header = f"论文库目录（共 {len(rows)} 篇）。用户提到其中的论文时，用这里的编号填 arxiv_ids："
     lines = [header]
     used = count_tokens(header)
-    for i, (arxiv_id, title) in enumerate(rows):
-        line = f"- {arxiv_id}  {title}"
+    for i, (arxiv_id, title, year) in enumerate(rows):
+        line = f"- {arxiv_id} ({year})  {title}"
         if used + count_tokens(line) > CATALOG_MAX_TOKENS:
             # 论文多了放不下：只列最近加入的，其余的提示用检索
             lines.append(f"- ……还有 {len(rows) - i} 篇没有列出，可以用 search_library 检索")

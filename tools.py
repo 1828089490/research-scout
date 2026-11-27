@@ -19,7 +19,7 @@ from openai import OpenAI
 from display import to_internal
 from embedder import build_headings, section_path
 from memory import update_memory
-from search import LINK_SQL, search_library
+from search import LINK_SQL, count_papers_in_years, search_library
 
 READ_SECTION_MAX_TOKENS = 3000
 READ_TURNS_MAX_TOKENS = 3000
@@ -142,6 +142,7 @@ SEARCH_LIBRARY = {
         "在本地论文库里按语义检索论文原文，返回最相关的 5 个块，每块带引用编号。只能查到论文里的内容，查不到我们对话里说过的话。"
         "论文库里的论文都是英文的，query 请用英文写，写成一句完整的问题或陈述，不要堆砌关键词。"
         "已经知道要查哪几篇论文时，把编号填进 arxiv_ids，只在这些论文里搜；否则填 null，搜整个库。"
+        "用户提过发表时间的范围（如“只看 2023 年以后的”）时，用 year_from、year_to 限定，含首尾两年；没提就填 null。"
     ),
     "parameters": {
         "type": "object",
@@ -152,17 +153,38 @@ SEARCH_LIBRARY = {
                 "items": {"type": "string"},
                 "description": '只在这些论文里搜，如 ["2305.06983"]；不限定就填 null',
             },
+            "year_from": {"type": ["integer", "null"], "description": "只搜这一年及以后发表的论文，如 2023；不限定就填 null"},
+            "year_to": {"type": ["integer", "null"], "description": "只搜这一年及以前发表的论文，如 2024；不限定就填 null"},
         },
-        "required": ["query", "arxiv_ids"],
+        "required": ["query", "arxiv_ids", "year_from", "year_to"],
         "additionalProperties": False,
     },
 }
 
 
-def run_search_library(ctx: ToolContext, query: str, arxiv_ids: list[str] | None) -> dict:
+def check_years(year_from: int | None, year_to: int | None) -> None:
+    for year in (year_from, year_to):
+        if year is not None and not 1990 <= year <= 2100:
+            raise ToolError(f"年份 {year} 不对，要填四位数的年份，如 2023")
+    if year_from is not None and year_to is not None and year_from > year_to:
+        raise ToolError(f"year_from（{year_from}）不能大于 year_to（{year_to}）")
+
+
+def year_range_text(year_from: int | None, year_to: int | None) -> str:
+    if year_from is not None and year_to is not None:
+        return f"{year_from} 年" if year_from == year_to else f"{year_from}–{year_to} 年"
+    if year_from is not None:
+        return f"{year_from} 年及以后"
+    return f"{year_to} 年及以前"
+
+
+def run_search_library(
+    ctx: ToolContext, query: str, arxiv_ids: list[str] | None, year_from: int | None = None, year_to: int | None = None
+) -> dict:
     query = query.strip()
     if not query:
         raise ToolError("query 不能为空")
+    check_years(year_from, year_to)
 
     result = {}
     if arxiv_ids:
@@ -176,7 +198,14 @@ def run_search_library(ctx: ToolContext, query: str, arxiv_ids: list[str] | None
             result["missing"] = missing
         arxiv_ids = list(ready)
 
-    hits = search_library(ctx.conn, ctx.client, query, arxiv_ids=arxiv_ids or None)
+    hits = search_library(ctx.conn, ctx.client, query, arxiv_ids=arxiv_ids or None, year_from=year_from, year_to=year_to)
+    if not hits and (year_from is not None or year_to is not None):
+        # 范围内没搜到不算错误：告诉模型范围内有几篇，让它决定换个说法再搜，还是如实告诉用户
+        years = year_range_text(year_from, year_to)
+        result["note"] = (
+            f"{years}发表的论文里没有找到相关段落（论文库里这个范围内共有 {count_papers_in_years(ctx.conn, year_from, year_to)} 篇）。"
+            "如果用户点名要看范围外的论文，可以去掉年份限制再搜。"
+        )
     headings = load_headings(ctx.conn, list({h.arxiv_id for h in hits}))
     result["results"] = [
         {
