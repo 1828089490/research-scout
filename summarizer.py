@@ -1,6 +1,7 @@
 """把滑出窗口的几轮压进对话摘要（D1）：单独调用一次模型，输出固定结构的 JSON，程序校验通过才保存。"""
 
 import json
+import logging
 import os
 import re
 import sys
@@ -14,6 +15,8 @@ from openai import OpenAI
 
 from conversations import ENCODING, Turn, load_answers, load_citations, load_summary, load_window_turns
 from display import display_mapping, to_internal
+
+logger = logging.getLogger(__name__)
 
 # D1 的上限。长度不靠模型控制（实测它数不准词元，要求"不超过 400 词元"时两次都写到了 500 多），
 # 而是由程序在保存前删减：超过上限时，从最早的结论开始删，话题和轮次号保留
@@ -172,7 +175,13 @@ def fit_to_budget(summary: dict, through_turn: int) -> dict:
     conclusions = sorted(summary["conclusions"], key=lambda c: c["turn"])
     while conclusions and summary_tokens(summary | {"conclusions": conclusions}, through_turn) > SUMMARY_MAX_TOKENS:
         conclusions.pop(0)
-    return summary | {"conclusions": conclusions}
+    fitted = summary | {"conclusions": conclusions}
+    # 结论删光了还超：剩下的要求、话题、论文、未解决的问题现在不再删减，照常保存（上限是我们自己的预算，
+    # 超一些只是多花词元）。打警告是为了真发生时能知道，再决定要不要做下一步的删减
+    tokens = summary_tokens(fitted, through_turn)
+    if tokens > SUMMARY_MAX_TOKENS:
+        logger.warning("摘要删光结论后仍有 %d 词元，超过上限 %d（第 1–%d 轮）", tokens, SUMMARY_MAX_TOKENS, through_turn)
+    return fitted
 
 
 def validate(summary: dict, valid_numbers: set[int], max_turn: int, papers: dict[str, str]) -> list[str]:
