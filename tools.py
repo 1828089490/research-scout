@@ -18,6 +18,7 @@ from openai import OpenAI
 
 from display import to_internal
 from embedder import build_headings, section_path
+from memory import update_memory
 from search import LINK_SQL, search_library
 
 READ_SECTION_MAX_TOKENS = 3000
@@ -89,6 +90,8 @@ class ToolContext:
     client: OpenAI
     citations: Citations
     conversation: ConversationInfo | None = None
+    # 这个对话最近几条用户的原话（含这一轮的问题），update_memory 判断时只看这些
+    user_messages: list[str] = field(default_factory=list)
 
 
 def normalize_arxiv_id(arxiv_id: str) -> str:
@@ -391,13 +394,41 @@ def run_read_turns(ctx: ToolContext, turns: list[int]) -> dict:
     return result
 
 
+UPDATE_MEMORY = {
+    "name": "update_memory",
+    "description": (
+        "把关于用户本人、以后的对话也用得上的信息记进长期记忆，以后每次对话都会放进上下文（“关于用户的长期信息”）。"
+        "该调用：用户提到自己的研究方向、身份、背景；用户用“以后”“一直”等说出偏好（回答的语言、详略、格式、关注的范围），而且没说只限这次对话；"
+        "用户纠正或撤销以前的长期偏好（如“以后不用只看 2023 年以后的了”）。用户这一轮主要在问别的问题时也要调用，可以和检索放在同一步。"
+        "不该调用：只针对这一个问题的要求；用户说明只在这次对话里有效的要求；论文里的内容；你自己的推断。"
+        "工具会对照用户的原话决定新增、替换、删除还是不记，并告诉你结果；之后照常回答用户的问题。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "note": {
+                "type": "string",
+                "description": "要记住或要改的信息，一句话，尽量用用户的原话，如“用户的研究方向是 RAG 的检索时机”“用户不再要求只看 2023 年以后的论文”",
+            },
+        },
+        "required": ["note"],
+        "additionalProperties": False,
+    },
+}
+
+
+def run_update_memory(ctx: ToolContext, note: str) -> dict:
+    return update_memory(ctx.conn, ctx.client, ctx.user_messages, note)
+
+
 # ---------- 工具表和统一入口 ----------
 
-TOOL_SPECS = [SEARCH_LIBRARY, READ_SECTION, READ_TURNS]
+TOOL_SPECS = [SEARCH_LIBRARY, READ_SECTION, READ_TURNS, UPDATE_MEMORY]
 RUNNERS = {
     "search_library": run_search_library,
     "read_section": run_read_section,
     "read_turns": run_read_turns,
+    "update_memory": run_update_memory,
 }
 
 

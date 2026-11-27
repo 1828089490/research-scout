@@ -48,6 +48,8 @@ def ask(conn: psycopg.Connection, client: OpenAI, conversation_id: UUID | None, 
         citations=citations,
         history=history.messages,
         conversation=conversation,
+        # 存进数据库的原始输入（不带轮次标记）：给 update_memory 判断"这是不是用户自己说的"
+        user_messages=[*history.recent_questions, question],
     )
     # 回答生成之后才写库：中途出错时不会留下一个只有问题、没有回答的对话
     conversation_id, turn_index = save_turn(conn, conversation_id, question, result.answer, result.cited)

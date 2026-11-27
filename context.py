@@ -1,7 +1,7 @@
 """每一轮开始时，拼出放在当前问题前面的上下文。
 
 A 区指令和 B 区工具由 agent.py 通过 instructions、tools 参数传入；这里拼的是：
-C 论文库目录 → D1 摘要 → D2 最近几轮的原文 → 最近一轮回答引用的原文。
+C 用户档案（长期记忆）和论文库目录 → D1 摘要 → D2 最近几轮的原文 → 最近一轮回答引用的原文。
 D2 超过高水位时，先把最早的几轮压进摘要（懒压缩：用到时才做）。
 用户在对话里提出的要求没有单独的区域：还在窗口里时模型读原文，滑出窗口后由摘要的 requirements 保留。
 """
@@ -18,6 +18,7 @@ from openai import OpenAI
 
 from conversations import ENCODING, Turn, load_answers, load_citations, load_summary, load_window_turns, save_summary
 from display import display_mapping, to_internal
+from memory import load_memories, render_profile
 from summarizer import SummaryError, render_summary, summarize
 from tools import Citations
 
@@ -38,6 +39,7 @@ class History:
     summary_seconds: float = 0.0
     summary_error: str | None = None  # 摘要失败、走了退路时的原因
     window_turns: list[int] = field(default_factory=list)  # 原文放进了 D2 的轮次；read_turns 不再重复返回
+    recent_questions: list[str] = field(default_factory=list)  # 窗口里各轮用户的原话，update_memory 判断时要看
 
 
 def count_tokens(text: str) -> int:
@@ -106,7 +108,13 @@ def build_history(
     compress: bool = True,
 ) -> History:
     """mapping 是到上一轮为止的显示编号；citations 是这个对话的编号表。compress=False 只预览、不调用模型。"""
-    messages = [{"role": "developer", "content": build_catalog(conn)}]
+    messages = []
+    # C 区：用户档案在前，论文库目录在后。两者都很少变，放在前面能命中 prompt caching；
+    # 每轮都从表里读最新的，不冻结快照：新写入的记忆下一轮就生效
+    profile = render_profile(load_memories(conn))
+    if profile:
+        messages.append({"role": "developer", "content": profile})
+    messages.append({"role": "developer", "content": build_catalog(conn)})
     if conversation_id is None:
         return History(messages, 1)
 
@@ -138,6 +146,7 @@ def build_history(
             }
         )
     history.window_turns = [turn.turn_index for turn in keep]
+    history.recent_questions = [turn.question for turn in keep]
     for turn in keep:
         # 数据库里存的是用户的原始输入，其中的【k】是显示编号，换回内部编号
         question = to_internal(turn.question, mapping)

@@ -22,6 +22,15 @@ DEFAULT_REASONING_EFFORT = "low"  # 实测 medium 一轮 17.6 秒、low 8.4 秒�
 # A 区：指令
 INSTRUCTIONS = """你是 research-scout，一个帮助用户调研学术论文的助手。用户的论文库里收录了一批 arXiv 论文的全文。
 
+长期记忆：
+- 上下文开头"关于用户的长期信息"是用户在以前的对话里说过的，每一轮都要遵守；和这次对话里用户的新说法冲突时，以新说法为准。
+- 用户的话里出现下面这些时，调用 update_memory，哪怕用户这一轮主要在问别的问题（这时和检索放在同一步里一起调用）：
+  - 自己的研究方向、身份、背景，如"我做的是 RAG 方向""我是 NLP 方向的硕士生"；
+  - 用"以后""之后""一直"等说出的偏好，而且没说只限这次对话，如"以后回答都尽量简短""以后都用中文回答"；
+  - 纠正或撤销以前的长期偏好，如"我的研究方向改成……了""以后不用限制字数了"。
+- 不要调用：只针对这一个问题的要求（"这次列成一张表""这次详细点"）、用户说明只在这次对话里有效的要求、论文里的内容、你自己的推断。
+- 调用以后照常回答问题；可以在回答末尾用一句话告诉用户记下了什么。
+
 工作方式：
 - 用户在对话里提出的要求（回答的长度、格式、检索范围等），之后每一轮都要遵守，包括已经压进摘要的要求；前后说法不一致时，以后说的为准。
 - 先用工具查资料，再回答。论文库里的论文都是英文的，检索语句用英文写。
@@ -118,17 +127,19 @@ def run_turn(
     citations: Citations | None = None,
     history: list | None = None,
     conversation: ConversationInfo | None = None,
+    user_messages: list[str] | None = None,
 ) -> TurnResult:
     """跑一轮问答。
 
     citations：这个对话以前各轮的编号表；不传表示新对话，编号从 1 开始。
     history：放在当前问题前面的消息（论文库目录、摘要、最近几轮、引用的原文），由 context.py 拼好。
     conversation：read_turns 要用的对话信息；新对话不传。
+    user_messages：最近几条用户的原话（含这一轮），update_memory 判断时只看这些；不传就只用这一轮的问题。
     """
     model = os.environ["OPENAI_MODEL"]
     if citations is None:
         citations = Citations()
-    ctx = ToolContext(conn, client, citations, conversation)
+    ctx = ToolContext(conn, client, citations, conversation, user_messages or [question])
     # 这一轮发给模型的全部内容：历史 + 当前问题，之后每一步往后追加
     items: list = [*(history or []), {"role": "user", "content": question}]
     steps = []
@@ -158,6 +169,9 @@ def run_turn(
             result = json.loads(output)
             if "error" in result:
                 steps[-1].tool_calls[i] += f"\n      ✗ 被拒：{result['error']}"
+            elif call.name == "update_memory":
+                # 记忆改了什么也记进日志：存没存、为什么，排查漏记、错记时要看
+                steps[-1].tool_calls[i] += f"\n      → {result['result']}"
             items.append({"type": "function_call_output", "call_id": call.call_id, "output": output})
 
     # 最后一步 tool_choice="none"，模型不会再调用工具，正常情况下走不到这里
