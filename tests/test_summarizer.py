@@ -29,7 +29,6 @@ def make(requirements=None, conclusions=None) -> dict:
         "topics": [{"title": "FLARE 和 Self-RAG 的检索时机对比", "turns": [1, 3]}],
         "papers": [{"arxiv_id": "2305.06983", "title": "Active Retrieval Augmented Generation", "turns": [1]}],
         "conclusions": conclusions or [],
-        "corrections": [],
         "open_questions": [],
     }
 
@@ -79,5 +78,11 @@ merged = merge_papers(messy, titles)
 check("同一篇论文只留一条", [p["arxiv_id"] for p in merged] == ["2310.11511", "2305.06983"], merged)
 check("轮次号合并、去重、排序", merged[0]["turns"] == [5, 6, 7, 8] and merged[1]["turns"] == [5], merged)
 check("标题换成论文标题", merged[0]["title"] == "Self-RAG", merged)
+
+# 7. 去掉 corrections 以后：结构里没有这一项；以前存的摘要还带着它时，渲染和校验都不受影响
+check("结构里没有 corrections", "corrections" not in SCHEMA["properties"] and "corrections" not in SCHEMA["required"])
+legacy = make([LIMIT]) | {"corrections": [{"turn": 99, "text": "改写摘要的过程"}]}
+check("旧摘要里的 corrections 不再渲染", "更正" not in render_summary(legacy, 3))
+check("旧摘要里的 corrections 不参与校验", validate(legacy, {1, 2}, 3, PAPERS) == [])
 
 print(f"\n全部 {passed} 项通过")

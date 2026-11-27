@@ -71,18 +71,9 @@ SCHEMA = {
                 "additionalProperties": False,
             },
         },
-        "corrections": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {"turn": {"type": "integer"}, "text": {"type": "string"}},
-                "required": ["turn", "text"],
-                "additionalProperties": False,
-            },
-        },
         "open_questions": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["requirements", "topics", "papers", "conclusions", "corrections", "open_questions"],
+    "required": ["requirements", "topics", "papers", "conclusions", "open_questions"],
     "additionalProperties": False,
 }
 
@@ -90,7 +81,7 @@ INSTRUCTIONS = """你负责维护一个论文调研对话的摘要。输入是�
 
 规则：
 - 旧摘要里仍然有效的条目都保留，除非被新的对话推翻。留不留看重要性，不看时间早晚。
-- 被更正的结论直接替换成正确的说法，并把"更正"这件事记进 corrections。
+- 被更正的结论直接替换成正确的说法，不用另外记"更正过"这件事。
 - 丢掉寒暄、闲聊和走不通的尝试。不要添加输入里没有的事实。
 - 引用编号和轮次号原样保留：结论用到的【n】只写进 citations（只写数字），text 里不要写【n】；轮次号写进 turns 或 turn。
 - papers 的 arxiv_id 和 title 只能照抄输入里"引用的来源"给出的论文编号和标题，不要填引用编号。每篇论文只写一条，turns 写所有涉及它的轮次。
@@ -132,9 +123,6 @@ def render_summary(summary: dict, through_turn: int) -> str:
         for c in summary["conclusions"]:
             marks = "".join(f"【{n}】" for n in c["citations"])
             lines.append(f"- {c['text']}{marks}（第 {c['turn']} 轮）")
-    if summary["corrections"]:
-        lines.append("更正：")
-        lines += [f"- 第 {c['turn']} 轮：{c['text']}" for c in summary["corrections"]]
     if summary["open_questions"]:
         lines.append("还没解决的问题：")
         lines += [f"- {q}" for q in summary["open_questions"]]
@@ -195,7 +183,6 @@ def validate(summary: dict, valid_numbers: set[int], max_turn: int, papers: dict
         + [t for x in summary["topics"] for t in x["turns"]]
         + [t for x in summary["papers"] for t in x["turns"]]
         + [x["turn"] for x in summary["conclusions"]]
-        + [x["turn"] for x in summary["corrections"]]
     )
     bad_turns = sorted({t for t in turn_refs if not 1 <= t <= max_turn})
     if bad_turns:
