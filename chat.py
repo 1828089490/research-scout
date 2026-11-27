@@ -50,6 +50,8 @@ def ask(conn: psycopg.Connection, client: OpenAI, conversation_id: UUID | None, 
         conversation=conversation,
         # 存进数据库的原始输入（不带轮次标记）：给 update_memory 判断"这是不是用户自己说的"
         user_messages=[*history.recent_questions, question],
+        cited_numbers=history.cited_numbers,
+        requirement_texts=history.requirement_texts,
     )
     # 回答生成之后才写库：中途出错时不会留下一个只有问题、没有回答的对话
     conversation_id, turn_index = save_turn(conn, conversation_id, question, result.answer, result.cited)
@@ -73,6 +75,9 @@ def ask(conn: psycopg.Connection, client: OpenAI, conversation_id: UUID | None, 
         "compressed_turns": history.compressed,
         "summary_seconds": round(history.summary_seconds, 1),
         "summary_error": history.summary_error,
+        # 回答检查（5b）：第一次发现的问题（发现了就重写过一次）、最终回答仍有的问题和警告
+        "check_problems": result.check_problems,
+        "check_remaining": result.check_remaining,
     }
 
 
@@ -130,6 +135,10 @@ if __name__ == "__main__":
                 print("[摘要] 记下的用户要求：" + ("；".join(f"{q['text']}（第 {q['turn']} 轮）" for q in requirements) or "无"))
             if r["summary_error"]:
                 print(f"[摘要失败，走了退路] {r['summary_error']}")
+            for p in r["check_problems"]:
+                print(f"[回答检查] 发现问题，已重写一次：{p}")
+            for p in r["check_remaining"]:
+                print(f"[回答检查] 最终回答仍有：{p}")
             print(f"\n助手：\n{r['answer']}")
             if r["citations"]:
                 print("\n引用：")

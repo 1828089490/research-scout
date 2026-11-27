@@ -40,6 +40,9 @@ class History:
     summary_error: str | None = None  # 摘要失败、走了退路时的原因
     window_turns: list[int] = field(default_factory=list)  # 原文放进了 D2 的轮次；read_turns 不再重复返回
     recent_questions: list[str] = field(default_factory=list)  # 窗口里各轮用户的原话，update_memory 判断时要看
+    # 回答检查要用：上下文里给了原文的编号（最近一轮引用的块）；用户的要求（长期记忆在前、摘要里的要求在后，后面的为准）
+    cited_numbers: set[int] = field(default_factory=set)
+    requirement_texts: list[str] = field(default_factory=list)
 
 
 def count_tokens(text: str) -> int:
@@ -111,12 +114,14 @@ def build_history(
     messages = []
     # C 区：用户档案在前，论文库目录在后。两者都很少变，放在前面能命中 prompt caching；
     # 每轮都从表里读最新的，不冻结快照：新写入的记忆下一轮就生效
-    profile = render_profile(load_memories(conn))
+    memories = load_memories(conn)
+    profile = render_profile(memories)
     if profile:
         messages.append({"role": "developer", "content": profile})
     messages.append({"role": "developer", "content": build_catalog(conn)})
+    memory_texts = [m.content for m in memories]
     if conversation_id is None:
-        return History(messages, 1)
+        return History(messages, 1, requirement_texts=memory_texts)
 
     summary, through = load_summary(conn, conversation_id)
     turns = load_window_turns(conn, conversation_id)
@@ -147,6 +152,8 @@ def build_history(
         )
     history.window_turns = [turn.turn_index for turn in keep]
     history.recent_questions = [turn.question for turn in keep]
+    requirements = sorted(summary.get("requirements", []) if summary else [], key=lambda r: r["turn"])
+    history.requirement_texts = memory_texts + [r["text"] for r in requirements]
     for turn in keep:
         # 数据库里存的是用户的原始输入，其中的【k】是显示编号，换回内部编号
         question = to_internal(turn.question, mapping)
@@ -155,6 +162,7 @@ def build_history(
         messages.append({"role": "assistant", "content": turn.answer})
     if keep and keep[-1].citations:
         messages.append({"role": "developer", "content": format_cited(keep[-1])})
+        history.cited_numbers = {int(n) for n in keep[-1].citations}
     return history
 
 

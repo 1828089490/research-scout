@@ -58,13 +58,17 @@ class Citations:
         self.next_number = start
         self.sources: dict[int, Source] = {}  # 编号 -> 来源
         self._by_chunk: dict[int, int] = {}  # chunk_id -> 编号
+        # 这一轮工具返回过原文的编号（编号表每轮从数据库重新装入，所以只记这一轮的）；回答检查要用
+        self.returned_this_turn: set[int] = set()
 
     def number_for(self, source: Source) -> int:
         if source.chunk_id not in self._by_chunk:
             self._by_chunk[source.chunk_id] = self.next_number
             self.sources[self.next_number] = source
             self.next_number += 1
-        return self._by_chunk[source.chunk_id]
+        number = self._by_chunk[source.chunk_id]
+        self.returned_this_turn.add(number)
+        return number
 
     def add_known(self, number: int, source: Source) -> None:
         # 装入以前轮次已经分配过的编号
@@ -382,6 +386,8 @@ def run_read_turns(ctx: ToolContext, turns: list[int]) -> dict:
             (info.id, picked["to_read"]),
         ).fetchall()
         result = format_turns(rows, info.mapping)
+        # read_turns 返回了这些编号的原文，这一轮可以引用
+        ctx.citations.returned_this_turn.update(s["citation"] for item in result["turns"] for s in item["sources"])
     # 能修就修：多读的、不存在的、已在上下文里的，都照常处理其余的，再告诉模型
     if picked["in_context"]:
         result["in_context"] = f"第 {'、'.join(map(str, picked['in_context']))} 轮的原文已经在上面的对话里，没有重复返回"
@@ -408,7 +414,7 @@ UPDATE_MEMORY = {
         "properties": {
             "note": {
                 "type": "string",
-                "description": "要记住或要改的信息，一句话，尽量用用户的原话，如“用户的研究方向是 RAG 的检索时机”“用户不再要求只看 2023 年以后的论文”",
+                "description": "要记住或要改的信息，一句话，尽量用用户的原话，如“用户的研究方向是 RAG 的检索时机”“用户撤销了只看 2023 年以后论文的要求”",
             },
         },
         "required": ["note"],

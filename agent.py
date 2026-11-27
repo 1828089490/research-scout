@@ -8,12 +8,13 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import psycopg
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from checker import check_answer, length_limit, rewrite_message
 from tools import TOOL_SPECS, Citations, ConversationInfo, Source, ToolContext, execute_tool
 
 MAX_STEPS = 6  # 一轮最多调用 6 次模型，和 Onyx 的 MAX_LLM_CYCLES 一致
@@ -73,6 +74,8 @@ class TurnResult:
     invalid_citations: list[int]  # 回答里出现、但工具从没返回过的编号，说明模型编造了引用
     steps: list[StepLog]
     seconds: float
+    check_problems: list[str] = field(default_factory=list)  # 回答检查第一次发现的问题；有的话已经重写过一次
+    check_remaining: list[str] = field(default_factory=list)  # 最终回答仍有的问题和警告，只记日志
 
 
 def call_model(client: OpenAI, model: str, items: list, effort: str, last_step: bool):
@@ -104,11 +107,15 @@ def log_step(step: int, seconds: float, response, calls: list) -> StepLog:
     )
 
 
-def finish(response, citations: Citations, steps: list[StepLog], turn_start: float) -> TurnResult:
+def answer_text(response) -> str:
     answer = response.output_text
     if not answer.strip():
         # 比如输出长度用完、被截断。这不是模型能自己改正的问题，交给上层处理
         raise RuntimeError(f"模型没有给出回答（status = {response.status}）")
+    return answer
+
+
+def finish(answer: str, citations: Citations, steps: list[StepLog], turn_start: float) -> TurnResult:
     numbers = list(dict.fromkeys(int(n) for n in CITATION_PATTERN.findall(answer)))
     return TurnResult(
         answer=answer,
@@ -117,6 +124,35 @@ def finish(response, citations: Citations, steps: list[StepLog], turn_start: flo
         steps=steps,
         seconds=time.perf_counter() - turn_start,
     )
+
+
+def check_and_finish(
+    client: OpenAI, model: str, items: list, effort: str, response, citations: Citations,
+    steps: list[StepLog], turn_start: float, cited_numbers: set[int], limit: int | None,
+) -> TurnResult:
+    """回答检查（5b）：有问题就交还模型重写一次，不许调用工具；重写后的问题只记进日志，不再重写。"""
+    answer = answer_text(response)
+    known = set(citations.sources)
+    citable = citations.returned_this_turn | cited_numbers
+    report = check_answer(answer, known, citable, limit)
+    if not report.problems:
+        result = finish(answer, citations, steps, turn_start)
+        result.check_remaining = report.warnings
+        return result
+
+    items.append({"role": "developer", "content": rewrite_message(report.problems)})
+    start = time.perf_counter()
+    # 重写算额外的一步（可能是第 7 步）：上限 6 步管的是查资料，重写只改写法，所以禁止调用工具
+    rewritten = call_model(client, model, items, effort, last_step=True)
+    items.extend(rewritten.output)
+    steps.append(log_step(len(steps) + 1, time.perf_counter() - start, rewritten, []))
+    steps[-1].tool_calls.append("（回答检查后重写）")
+    answer = answer_text(rewritten)
+    again = check_answer(answer, known, citable, limit)
+    result = finish(answer, citations, steps, turn_start)
+    result.check_problems = report.problems
+    result.check_remaining = again.problems + again.warnings
+    return result
 
 
 def run_turn(
@@ -128,6 +164,8 @@ def run_turn(
     history: list | None = None,
     conversation: ConversationInfo | None = None,
     user_messages: list[str] | None = None,
+    cited_numbers: set[int] | None = None,
+    requirement_texts: list[str] | None = None,
 ) -> TurnResult:
     """跑一轮问答。
 
@@ -135,6 +173,7 @@ def run_turn(
     history：放在当前问题前面的消息（论文库目录、摘要、最近几轮、引用的原文），由 context.py 拼好。
     conversation：read_turns 要用的对话信息；新对话不传。
     user_messages：最近几条用户的原话（含这一轮），update_memory 判断时只看这些；不传就只用这一轮的问题。
+    cited_numbers、requirement_texts：回答检查要用，上下文里给了原文的编号和用户的要求（由 context.py 算好）。
     """
     model = os.environ["OPENAI_MODEL"]
     if citations is None:
@@ -160,7 +199,10 @@ def run_turn(
         steps.append(log_step(step, seconds, response, calls))
 
         if not calls:
-            return finish(response, citations, steps, turn_start)
+            return check_and_finish(
+                client, model, items, effort, response, citations, steps, turn_start,
+                cited_numbers or set(), length_limit([*(requirement_texts or []), question]),
+            )
 
         # 一步里可能同时发起几个工具调用（比如对比两篇论文时各搜一次），逐个执行
         for i, call in enumerate(calls):
