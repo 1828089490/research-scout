@@ -111,8 +111,10 @@ class ToolContext:
     user_messages: list[str] = field(default_factory=list)
     # search_arxiv 搜到的论文，由程序直接交给前端显示成卡片（不经过模型）；一轮里搜几次都累积在这里
     arxiv_results: list[dict] = field(default_factory=list)
-    # 前端的"联网搜索"开关。关着时 search_arxiv 根本不在工具列表里（agent.py）；这里再兜一层
+    # 前端的"联网搜索"开关。关着时 search_arxiv、add_paper 根本不在工具列表里（agent.py）；这里再兜一层
     web_search: bool = False
+    # 这一轮已经用 add_paper 处理过的论文（含失败的）：每轮最多 ADD_PAPER_MAX_PER_TURN 篇
+    papers_attempted: list[str] = field(default_factory=list)
 
 
 def normalize_arxiv_id(arxiv_id: str) -> str:
@@ -359,6 +361,79 @@ def run_search_arxiv(ctx: ToolContext, queries: list[str], year_from: int | None
         years = f"{year_range_text(year_from, year_to)}发表的" if year_from is not None or year_to is not None else ""
         result["note"] = f"没有搜到{years}论文。可以减少关键词、换个说法再搜。"
     result["results"] = items
+    return result
+
+
+# ---------- add_paper ----------
+
+ADD_PAPER_MAX_PER_TURN = 3  # 实测一篇入库 10–11 秒，3 篇用户要多等 30 多秒（同步还是异步见文档专题 9）
+# arXiv 编号：新式 2305.06983，旧式 hep-th/9901001
+ARXIV_ID_PATTERN = re.compile(r"^(\d{4}\.\d{4,5}|[a-z\-]+(\.[A-Z]{2})?/\d{7})$")
+
+ADD_PAPER = {
+    "name": "add_paper",
+    "description": (
+        "把 arXiv 上的论文加进论文库：下载、解析、切块、向量化，一篇约 10 秒。加好以后，这一轮就能用 search_library、read_section 查它的正文。"
+        "什么时候用：用户要求把某篇论文加进库；或者回答需要论文正文才能说清楚（方法细节、实验设置、具体数字），而这篇只有摘要、不在论文库里。"
+        "用户只是想知道有哪些相关论文时，看摘要就够了，不要加。"
+        f"每轮最多加 {ADD_PAPER_MAX_PER_TURN} 篇，只加真正需要读正文的。已经在库里的（search_arxiv 结果里 in_library 为 true）不用加。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "arxiv_ids": {"type": "array", "items": {"type": "string"}, "description": '要加入的论文编号，如 ["2510.22344"]'},
+        },
+        "required": ["arxiv_ids"],
+        "additionalProperties": False,
+    },
+}
+
+
+def ingest_one(conn: psycopg.Connection, client: OpenAI, arxiv_id: str) -> str:
+    # 入库流程和命令行的 library.py 完全一样，这里只是调用它。用到时才导入：
+    # 它要加载 PDF、HTML 解析库，只做问答时不用加载；测试时也方便换掉
+    from library import add_paper
+
+    return add_paper(conn, client, arxiv_id)
+
+
+def run_add_paper(ctx: ToolContext, arxiv_ids: list[str]) -> dict:
+    if not ctx.web_search:
+        # 关着时这个工具不在工具列表里，模型本来调用不到；万一调用了，让它把原因告诉用户
+        raise ToolError("用户没有打开联网搜索，不能把论文加进论文库（加入要从 arXiv 下载论文）。请告诉用户：必须先打开联网搜索才能加入")
+    ids = list(dict.fromkeys(normalize_arxiv_id(a) for a in arxiv_ids if a.strip()))
+    if not ids:
+        raise ToolError("arxiv_ids 不能为空")
+    room = ADD_PAPER_MAX_PER_TURN - len(ctx.papers_attempted)
+    if room <= 0:
+        raise ToolError(f"这一轮已经处理过 {ADD_PAPER_MAX_PER_TURN} 篇，不能再加；先用已加入的论文回答，需要的话下一轮再加")
+
+    result: dict = {}
+    if len(ids) > room:
+        result["over_limit"] = f"每轮最多 {ADD_PAPER_MAX_PER_TURN} 篇，{ids[room:]} 没有加，需要的话下一轮再加"
+        ids = ids[:room]
+    papers = []
+    for arxiv_id in ids:
+        ctx.papers_attempted.append(arxiv_id)
+        if not ARXIV_ID_PATTERN.match(arxiv_id):
+            papers.append({"arxiv_id": arxiv_id, "in_library": False, "result": "编号格式不对，应该像 2305.06983"})
+            continue
+        try:
+            message = ingest_one(ctx.conn, ctx.client, arxiv_id)
+        except (httpx.HTTPError, ET.ParseError) as e:
+            # 下载失败（重试过了）：其他论文照常加，告诉模型哪篇没加上
+            message = f"从 arXiv 下载失败（{type(e).__name__}）"
+        # 其他异常（数据库断开、OpenAI 密钥失效）不在这里捕获：模型解决不了，这一轮失败
+        papers.append({"arxiv_id": arxiv_id, "in_library": False, "result": message})
+    # 成没成功不看提示文字，直接查库：处理完成（ready）的才算在库里
+    ready = ready_papers(ctx.conn, [p["arxiv_id"] for p in papers])
+    for p in papers:
+        p["in_library"] = p["arxiv_id"] in ready
+        if p["in_library"]:
+            p["title"] = ready[p["arxiv_id"]]
+    result["papers"] = papers
+    if any(p["in_library"] for p in papers):
+        result["next"] = "已在库里的论文现在可以用 search_library（arxiv_ids 填它的编号）或 read_section 查正文"
     return result
 
 
@@ -621,10 +696,11 @@ def run_update_memory(ctx: ToolContext, note: str) -> dict:
 
 # ---------- 工具表和统一入口 ----------
 
-TOOL_SPECS = [SEARCH_LIBRARY, SEARCH_ARXIV, READ_SECTION, READ_TURNS, UPDATE_MEMORY]
+TOOL_SPECS = [SEARCH_LIBRARY, SEARCH_ARXIV, ADD_PAPER, READ_SECTION, READ_TURNS, UPDATE_MEMORY]
 RUNNERS = {
     "search_library": run_search_library,
     "search_arxiv": run_search_arxiv,
+    "add_paper": run_add_paper,
     "read_section": run_read_section,
     "read_turns": run_read_turns,
     "update_memory": run_update_memory,

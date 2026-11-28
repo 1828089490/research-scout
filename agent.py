@@ -54,15 +54,17 @@ INSTRUCTIONS = """你是 research-scout，一个帮助用户调研学术论文�
 WEB_SEARCH_ON = """
 联网搜索（用户已打开）：
 - 论文库里查不到相关内容，或者用户要找库里没有的论文时，用 search_arxiv 去 arXiv 上找。搜到的论文会以卡片的形式直接显示给用户，回答里不要逐篇列出，只说哪几篇和问题相关、为什么，并引用它们摘要的编号。
-- 摘要只能说明论文做了什么；方法细节要读正文。目前还不能把论文加进论文库，需要时告诉用户哪几篇值得加入。"""
+- 摘要只能说明论文做了什么。回答需要正文才能说清楚（方法细节、实验设置、具体数字）时，用 add_paper 把这篇加进论文库，再用 search_library 或 read_section 查正文；用户要求加入某篇论文时也用 add_paper。每轮最多加 3 篇，一篇约 10 秒，只加真正需要读正文的。"""
 WEB_SEARCH_OFF = """
-联网搜索（用户没有打开）：论文库里查不到相关论文时如实说明；用户想找库里没有的论文，提示他可以打开联网搜索。"""
+联网搜索（用户没有打开）：
+- 论文库里查不到相关论文时如实说明；用户想找库里没有的论文，提示他可以打开联网搜索。
+- 用户要求把论文加进论文库时，告诉他必须先打开联网搜索才能加入：加入要从 arXiv 下载论文。不要说已经加入，也不要假装去加。"""
 
 LAST_STEP_REMINDER = "已经到了本轮的最后一步，不能再调用工具。请根据上面已经拿到的资料回答；资料不够的地方，直接说明还缺什么。"
 
 # 转换成 Responses API 要求的工具格式。strict=True：模型给出的参数一定符合 JSON Schema
 RESPONSES_TOOLS = [{"type": "function", "strict": True, **spec} for spec in TOOL_SPECS]
-WEB_TOOLS = {"search_arxiv"}  # 只有打开联网搜索时才给模型的工具
+WEB_TOOLS = {"search_arxiv", "add_paper"}  # 都要访问 arXiv，只有打开联网搜索时才给模型
 
 
 def setup_for(web_search: bool) -> tuple[str, list[dict]]:
@@ -246,6 +248,9 @@ def run_turn(
                 steps[-1].tool_calls[i] += f"\n      → {len(found)} 篇，其中 {in_library} 篇已在论文库里"
                 if "failed" in result:
                     steps[-1].tool_calls[i] += f"；失败：{'；'.join(result['failed'])}"
+            elif call.name == "add_paper":
+                for p in result["papers"]:
+                    steps[-1].tool_calls[i] += f"\n      → {p['arxiv_id']}：{p['result']}"
             items.append({"type": "function_call_output", "call_id": call.call_id, "output": output})
 
     # 最后一步 tool_choice="none"，模型不会再调用工具，正常情况下走不到这里
