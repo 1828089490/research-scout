@@ -3,13 +3,10 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-import tiktoken
-
 from pdf_parser import Segment, extract_segments
+from tokenizer import count_tokens, decode, encode
 
 MAX_TOKENS = 500
-# text-embedding-3-small 使用的分词方式，按它来数词元
-ENCODING = tiktoken.get_encoding("cl100k_base")
 
 
 @dataclass
@@ -33,10 +30,6 @@ class Chunk:
     anchor: str | None = None
 
 
-def count_tokens(text: str) -> int:
-    return len(ENCODING.encode(text))
-
-
 def split_sentences(text: str) -> list[str]:
     # 在 . ? ! 后面、空格之后紧跟大写字母的地方切开
     # 只认大写字母，避免把 "et al. 2020"、"Fig. 3" 这类地方当成句子结尾
@@ -45,8 +38,8 @@ def split_sentences(text: str) -> list[str]:
 
 def split_by_tokens(text: str) -> list[str]:
     # 兜底：一句话本身就超过上限（比如没有句号的表格文字），只能按词元数硬切
-    tokens = ENCODING.encode(text)
-    return [ENCODING.decode(tokens[i : i + MAX_TOKENS]) for i in range(0, len(tokens), MAX_TOKENS)]
+    tokens = encode(text)
+    return [decode(tokens[i : i + MAX_TOKENS]) for i in range(0, len(tokens), MAX_TOKENS)]
 
 
 def to_sentences(segments: list[Segment]) -> list[Sentence]:

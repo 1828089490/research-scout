@@ -13,9 +13,10 @@ import psycopg
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from conversations import ENCODING, Turn, load_answers, load_citations, load_summary, load_window_turns
+from conversations import Turn, load_answers, load_citations, load_summary, load_window_turns
 from display import display_mapping, to_internal
 from llm import lowest_effort
+from tokenizer import count_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -222,7 +223,7 @@ def merge_papers(entries: list[dict], titles: dict[str, str]) -> list[dict]:
 
 
 def summary_tokens(summary: dict, through_turn: int) -> int:
-    return len(ENCODING.encode(render_summary(summary, through_turn)))
+    return count_tokens(render_summary(summary, through_turn))
 
 
 def fit_to_budget(summary: dict, through_turn: int) -> dict:
@@ -328,7 +329,7 @@ if __name__ == "__main__":
     conversation_id, through = UUID(sys.argv[1]), int(sys.argv[2])
 
     def show(attempt: int, output: str, problems: list[str]) -> None:
-        print(f"\n{'─' * 10} 第 {attempt} 次尝试：{len(ENCODING.encode(output))} 词元 {'─' * 10}\n{output}")
+        print(f"\n{'─' * 10} 第 {attempt} 次尝试：{count_tokens(output)} 词元 {'─' * 10}\n{output}")
         print("校验：" + ("通过" if not problems else "；".join(problems)))
 
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:

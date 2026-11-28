@@ -4,14 +4,11 @@ from dataclasses import asdict, dataclass
 from uuid import UUID
 
 import psycopg
-import tiktoken
 from psycopg.types.json import Jsonb
 
+from tokenizer import count_tokens
 from tools import Citations, Source
 
-# 和 chunker.py 一样用 cl100k_base 数词元。gpt-5-mini 实际的分词方式不同，
-# 但滑动窗口只需要近似值；而且 cl100k_base 已经预下载进 Docker 镜像，运行时不用联网
-ENCODING = tiktoken.get_encoding("cl100k_base")
 TITLE_MAX_CHARS = 50
 
 
@@ -99,7 +96,7 @@ def save_turn(
     search_results 是这一轮 search_arxiv 搜到的论文（前端的卡片），只给前端重新打开对话时显示，
     从来不读回上下文、也不交给摘要：工具结果只活一轮，以后还要用的只有被引用来源的快照。
     """
-    tokens = len(ENCODING.encode(question)) + len(ENCODING.encode(answer))
+    tokens = count_tokens(question) + count_tokens(answer)
     # 存的是来源的完整快照（含原文），而不只是 chunk_id：
     # 论文有新版本时 ingest.py 会删掉旧块重新切，旧的 chunk_id 就不存在了，历史引用不能跟着失效
     citations = Jsonb({str(number): asdict(source) for number, source in cited.items()})

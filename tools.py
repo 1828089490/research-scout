@@ -14,7 +14,6 @@ from uuid import UUID
 
 import httpx
 import psycopg
-import tiktoken
 from dotenv import load_dotenv
 from openai import OpenAI
 
@@ -23,12 +22,11 @@ from display import to_internal
 from embedder import build_headings, section_path
 from memory import update_memory
 from search import LINK_SQL, count_papers_in_years, search_library
+from tokenizer import count_tokens
 
 READ_SECTION_MAX_TOKENS = 3000
 READ_TURNS_MAX_TOKENS = 3000
 READ_TURNS_MAX_COUNT = 3  # 一次最多读几轮
-# 和 conversations.py 一样用 cl100k_base 估算词元（这里不能直接 import conversations：它反过来 import 本文件）
-ENCODING = tiktoken.get_encoding("cl100k_base")
 # 章节编号：数字（3、3.2.1）或附录字母（A、B.1），后面必须是空格或结尾，
 # 所以 "Abstract"、"References" 不会被当成附录编号
 SECTION_NUMBER = re.compile(r"^([A-Z]|\d+)(\.\d+)*(?= |$)")
@@ -549,10 +547,6 @@ READ_TURNS = {
         "additionalProperties": False,
     },
 }
-
-
-def count_tokens(text: str) -> int:
-    return len(ENCODING.encode(text))
 
 
 def pick_turns(requested: list[int], info: ConversationInfo) -> dict:

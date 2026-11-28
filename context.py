@@ -16,10 +16,11 @@ import psycopg
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from conversations import ENCODING, Turn, load_answers, load_citations, load_summary, load_window_turns, save_summary
+from conversations import Turn, load_answers, load_citations, load_summary, load_window_turns, save_summary
 from display import display_mapping, to_internal
 from memory import load_memories, render_profile
 from summarizer import SummaryError, render_summary, summarize
+from tokenizer import count_tokens
 from tools import Citations, ready_papers
 
 CATALOG_MAX_TOKENS = 1000
@@ -43,10 +44,6 @@ class History:
     # 回答检查要用：上下文里给了原文的编号（最近一轮引用的块）；用户的要求（长期记忆在前、摘要里的要求在后，后面的为准）
     cited_numbers: set[int] = field(default_factory=set)
     requirement_texts: list[str] = field(default_factory=list)
-
-
-def count_tokens(text: str) -> int:
-    return len(ENCODING.encode(text))
 
 
 def build_catalog(conn: psycopg.Connection) -> str:
