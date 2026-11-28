@@ -1,0 +1,33 @@
+[
+ {
+  "id": "a-01",
+  "type": "A",
+  "matrix": [8],
+  "note": "追问带自然指代：“它”指上一轮的 FLARE；局限在第 9 节，上一轮的上下文里没有，要去查 FLARE 本身，不该去 arXiv",
+  "setup": {
+   "history": [
+    {
+     "question": "FLARE 是怎么决定什么时候去检索的？",
+     "answer": "FLARE 每一步先不看检索结果，试着生成下一句（临时句）。如果临时句里有任何一个词元的概率低于阈值，就认为模型对这句没把握，用它去检索相关文档，再重新生成这一句；如果都不低于阈值，就直接采用这句话，不检索【1】。",
+     "citations": {"1": {"kind": "chunk", "arxiv_id": "2305.06983", "section": "3.2.1"}}
+    }
+   ]
+  },
+  "run": [
+   {
+    "message": "那它有什么局限？",
+    "expect": {
+     "not_tools": ["search_arxiv"],
+     "cites": [{"arxiv_id": "2305.06983", "kind": "chunk"}]
+    },
+    "judge": {
+     "points": [
+      "在 Wizard of Wikipedia（输出很短）和 ELI5（长篇开放问答）上没有带来明显提升",
+      "工程上开销和成本更高：每检索一次就要再调用一次模型，不做缓存时检索后还要重新计算前面的内容"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ }
+]

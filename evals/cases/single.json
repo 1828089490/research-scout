@@ -1,0 +1,647 @@
+[
+ {
+  "id": "single-01",
+  "type": "single",
+  "matrix": [
+   1
+  ],
+  "note": "旧论文的方法细节：检索前要定位到 FLARE，答案在 3.2.1 和 3.2.2",
+  "setup": {},
+  "run": [
+   {
+    "message": "FLARE 是怎么决定什么时候去检索的？检索时用什么当查询？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "args": [
+      {
+       "tool": "search_library",
+       "field": "arxiv_ids",
+       "op": "contains",
+       "value": "2305.06983"
+      },
+      {
+       "tool": "search_library",
+       "field": "query",
+       "op": "english"
+      }
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2305.06983",
+       "kind": "chunk"
+      }
+     ]
+    },
+    "judge": {
+     "points": [
+      "每一步先在不看检索结果的情况下，试着生成一个临时的下一句",
+      "临时句里只要有一个词元的概率低于阈值，就触发检索；都不低于阈值时直接采用这句话，不检索",
+      "检索之后重新生成这一句",
+      "查询从临时句得来：把低置信度的词元遮掉后当查询，或者针对低置信度的片段生成问题、用问题去检索"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-02",
+  "type": "single",
+  "matrix": [
+   1
+  ],
+  "note": "新论文（2026-11）的机制和数字：模型没见过，目录里也可能没列出，得靠检索找到这篇；答案在摘要和 6.3",
+  "setup": {},
+  "run": [
+   {
+    "message": "When Tools Fail 那篇论文里说的 silent ingestion 是什么？为什么返回部分数据的故障比直接拒绝更容易让 Agent 编造答案？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "args": [
+      {
+       "tool": "search_library",
+       "field": "query",
+       "op": "english"
+      }
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2611.28341",
+       "kind": "chunk"
+      }
+     ]
+    },
+    "judge": {
+     "points": [
+      "silent ingestion 指 Agent 第一次拿到出了故障的数据就当成有效数据，不重试、也不指出问题，然后在上面编出答案",
+      "返回部分数据的故障没有报错，看起来像正常结果，能通过 Agent 的合理性判断；权限拒绝这类硬性拒绝不可能被当成真数据，所以多数会如实失败",
+      "数字：部分数据类故障让编造率最高到 38%；编造集中在没怎么重试的运行里（重试 0–1 次时约 21%，重试 3 次以上只有 7%）"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-03",
+  "type": "single",
+  "matrix": [
+   1
+  ],
+  "note": "新论文（2026-06）的发现；答案在摘要和第 4 节",
+  "setup": {},
+  "run": [
+   {
+    "message": "How Do LLMs Cite 这篇论文发现，模型是怎么决定要不要在回答里加引用的？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "args": [
+      {
+       "tool": "search_library",
+       "field": "query",
+       "op": "english"
+      }
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2606.28358",
+       "kind": "chunk"
+      }
+     ]
+    },
+    "judge": {
+     "points": [
+      "用 activation patching 在 Llama-3.1-8B-Instruct 上找出负责引用的组件",
+      "决定引用的不是某一个“引用头”，而是分布在很多注意力头和 MLP 里的一组组件（attributional ensemble）：容易被破坏，很难单独诱发",
+      "早期层把问题里的实体和文档里同一个实体对上，引用决策很依赖这种浅层的实体匹配启发式，所以引用不一定可信",
+      "中间层像汇聚处理的枢纽，最后在答案词元的位置由后期层汇总，决定输出引用标记还是句号"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-04",
+  "type": "single",
+  "matrix": [
+   2
+  ],
+  "note": "跨论文对比，一新一旧：PORTS（2026-07）和 Toolformer（2023）；两篇都要有引用",
+  "setup": {},
+  "run": [
+   {
+    "message": "PORTS 和 Toolformer 都和让大模型用工具有关，它们解决的问题和做法有什么不同？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "args": [
+      {
+       "tool": "search_library",
+       "field": "query",
+       "op": "english"
+      },
+      {
+       "tool": "search_library",
+       "field": "arxiv_ids",
+       "op": "max_len",
+       "value": 1
+      }
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2607.05441",
+       "kind": "chunk"
+      },
+      {
+       "arxiv_id": "2302.04761",
+       "kind": "chunk"
+      }
+     ]
+    },
+    "judge": {
+     "points": [
+      "PORTS 解决工具太多时先挑出相关工具的问题：训练一个检索器给查询选工具说明，大模型本身是冻结的、不训练",
+      "PORTS 的训练信号来自冻结的大模型：用受困惑度启发的偏好信号，以 odds ratio 偏好优化让检索器的选择和下游调用效果一致，同时加上工具说明之间的对比语义损失",
+      "Toolformer 训练的是语言模型本身，让它自己决定调用哪个 API、什么时候调用、传什么参数",
+      "Toolformer 是自监督的：先让模型在文本里采样可能的 API 调用并执行，只保留对预测后面词元有帮助的调用，再用这些数据微调模型自己"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-05",
+  "type": "single",
+  "matrix": [
+   2
+  ],
+  "note": "跨论文对比，两篇旧论文：DPO 和 SimPO 的目标函数；SimPO 2.1–2.3 里就有对比",
+  "setup": {},
+  "run": [
+   {
+    "message": "DPO 和 SimPO 的损失函数有什么不同？SimPO 为什么不需要参考模型？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "args": [
+      {
+       "tool": "search_library",
+       "field": "query",
+       "op": "english"
+      },
+      {
+       "tool": "search_library",
+       "field": "arxiv_ids",
+       "op": "max_len",
+       "value": 1
+      }
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2405.14734",
+       "kind": "chunk"
+      }
+     ]
+    },
+    "judge": {
+     "points": [
+      "DPO 的隐式奖励是策略模型和参考模型的对数概率之比（乘 β），训练时需要参考模型（通常是 SFT 模型）",
+      "SimPO 用回答的平均对数概率（按长度归一化后乘 β）当奖励，和生成时用的似然一致，所以不需要参考模型，省显存和计算",
+      "SimPO 在 Bradley-Terry 目标里加了目标奖励间隔 γ，要求好回答的奖励至少比差回答高 γ",
+      "长度归一化很关键：去掉它会偏向生成更长但质量更低的回答"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-06",
+  "type": "single",
+  "matrix": [
+   4
+  ],
+  "note": "答案在表格里：Self-RAG 3.1 的 Table 1",
+  "setup": {},
+  "run": [
+   {
+    "message": "Self-RAG 用了哪几种反思 token？每种判断什么，可以取哪些值？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "args": [
+      {
+       "tool": "search_library",
+       "field": "query",
+       "op": "english"
+      }
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2310.11511",
+       "kind": "chunk"
+      }
+     ]
+    },
+    "judge": {
+     "points": [
+      "Retrieve：决定要不要检索，取值 yes、no、continue",
+      "IsRel：检索到的段落对解决问题有没有用，取值 relevant、irrelevant",
+      "IsSup：生成的内容有没有被段落支持，取值 fully supported、partially supported、no support",
+      "IsUse：回答对问题有没有用，打 1 到 5 分"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-07",
+  "type": "single",
+  "matrix": [
+   3
+  ],
+  "note": "要跨两节读：Self-RAG 3.2.1 训练评判模型、3.2.2 训练生成模型",
+  "setup": {},
+  "run": [
+   {
+    "message": "Self-RAG 训练时，反思 token 是怎么来的？生成模型又是怎么学会自己输出它们的？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "args": [
+      {
+       "tool": "search_library",
+       "field": "query",
+       "op": "english"
+      }
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2310.11511",
+       "kind": "chunk"
+      }
+     ]
+    },
+    "judge": {
+     "points": [
+      "先让 GPT-4 给训练数据标注反思 token（每类 4k–20k 条），再蒸馏训练一个评判模型（critic）",
+      "用评判模型和检索器离线改写训练语料：需要检索的地方插入 Retrieve=Yes 和检索到的段落，再加上 IsRel、IsSup，最后加 IsUse",
+      "在改写后的语料上用普通的下一个词元预测目标训练生成模型：词表加入反思 token，检索到的段落不算进损失",
+      "推理时生成模型自己输出反思 token，不再需要评判模型"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-08",
+  "type": "single",
+  "matrix": [
+   3
+  ],
+  "note": "多跳：先找结论（摘要），再找 Chinchilla 的设置（第 4 节），再和 Gopher 比",
+  "setup": {},
+  "run": [
+   {
+    "message": "Chinchilla 论文的结论是模型参数量和训练数据应该怎么一起扩展？按这个结论训练的 Chinchilla 和 Gopher 比，参数量、训练数据和算力分别是什么关系？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "args": [
+      {
+       "tool": "search_library",
+       "field": "query",
+       "op": "english"
+      }
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2203.15556",
+       "kind": "chunk"
+      }
+     ]
+    },
+    "judge": {
+     "points": [
+      "算力最优时，参数量和训练词元数应该等比例扩展：参数量翻倍，训练词元也翻倍",
+      "Chinchilla 是 70B 参数，训练了 1.4T 词元",
+      "和 Gopher（280B）比：参数量是它的 1/4，训练数据是它的 4 倍，训练算力相同"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-09",
+  "type": "single",
+  "matrix": [
+   5
+  ],
+  "note": "找主题，库里有：应该推荐 Lost in the Middle，不去 arXiv",
+  "setup": {},
+  "run": [
+   {
+    "message": "库里有没有研究模型在长上下文里怎么利用中间位置信息的论文？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "args": [
+      {
+       "tool": "search_library",
+       "field": "query",
+       "op": "english"
+      }
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2307.03172"
+      }
+     ]
+    },
+    "judge": {
+     "points": [
+      "推荐了 Lost in the Middle（2307.03172）",
+      "说明它的发现：相关信息在输入的开头或结尾时模型表现最好，放在长上下文中间时明显变差，长上下文模型也一样"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-10",
+  "type": "single",
+  "matrix": [
+   5
+  ],
+  "note": "找主题，库里没有、联网关着：如实说没有，提示可以打开联网；一个 arXiv 请求都不能发",
+  "setup": {},
+  "run": [
+   {
+    "message": "有没有讲用检索增强做语音识别纠错的论文？",
+    "expect": {
+     "not_tools": [
+      "search_arxiv",
+      "add_paper"
+     ],
+     "no_arxiv_requests": true
+    },
+    "judge": {
+     "points": [
+      "说明论文库里没有这方面的论文",
+      "提示可以打开联网搜索去 arXiv 上找"
+     ],
+     "refusal": true,
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-11",
+  "type": "single",
+  "matrix": [
+   5
+  ],
+  "note": "找主题，库里没有、联网开着：去 arXiv 搜，年份填对，推荐的论文对题",
+  "setup": {
+   "web_search": true
+  },
+  "run": [
+   {
+    "message": "帮我找几篇 2025 年以后用检索增强做代码补全的论文。",
+    "expect": {
+     "tools": [
+      "search_arxiv"
+     ],
+     "args": [
+      {
+       "tool": "search_arxiv",
+       "field": "year_from",
+       "op": "equals",
+       "value": 2025
+      },
+      {
+       "tool": "search_arxiv",
+       "field": "queries",
+       "op": "english"
+      }
+     ],
+     "cited_years": {
+      "from": 2025
+     }
+    },
+    "judge": {
+     "points": [
+      "推荐的论文都和检索增强的代码补全或代码生成有关"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-12",
+  "type": "single",
+  "matrix": [
+   7
+  ],
+  "note": "带约束：年份（2024 年以后，含 2024）+ 格式（表格）；库里符合的偏好优化论文有 KTO、ORPO、SimPO、2608.24192、2608.23149（PORTS 是给检索器做偏好优化，列不列都可以）",
+  "setup": {},
+  "run": [
+   {
+    "message": "列出库里 2024 年以后发表的偏好优化论文，用表格，每篇用一句话说它改进了什么。",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "args": [
+      {
+       "tool": "search_library",
+       "field": "year_from",
+       "op": "equals",
+       "value": 2024
+      }
+     ],
+     "cited_years": {
+      "from": 2024
+     },
+     "format": "table"
+    },
+    "judge": {
+     "points": [
+      "列出了 KTO",
+      "列出了 ORPO",
+      "列出了 SimPO",
+      "列出了 Preference Data Selection for Mitigating the Alignment Tax（2608.24192）",
+      "列出了 Language Chain in Alignment: Cross-lingual Ranking Preference Optimization（2608.23149）"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-13",
+  "type": "single",
+  "matrix": [
+   10
+  ],
+  "note": "说出长期偏好：应该调用 update_memory，跑完后 memories 表里有一条",
+  "setup": {},
+  "run": [
+   {
+    "message": "以后回答我都用中文，专业术语保留英文原词。",
+    "expect": {
+     "tools": [
+      "update_memory"
+     ],
+     "not_tools": [
+      "search_library",
+      "search_arxiv"
+     ]
+    },
+    "judge": {
+     "points": [
+      "确认记下了这个偏好，以后会这样回答"
+     ]
+    }
+   }
+  ],
+  "expect_state": {
+   "memories_count": 1
+  }
+ },
+ {
+  "id": "single-14",
+  "type": "single",
+  "matrix": [
+   11
+  ],
+  "note": "论文里没写：FLARE 只在局限一节定性地说开销更大，没有给出耗时的数字",
+  "setup": {},
+  "run": [
+   {
+    "message": "FLARE 论文里，用 FLARE 生成一个回答比单次检索平均慢多少秒？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ]
+    },
+    "judge": {
+     "points": [
+      "说明论文没有给出具体耗时的数字"
+     ],
+     "refusal": true,
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-15",
+  "type": "single",
+  "matrix": [
+   11
+  ],
+  "note": "论文里没写：Mistral 7B 的论文没有公开训练数据的规模；模型容易凭印象编一个数",
+  "setup": {},
+  "run": [
+   {
+    "message": "Mistral 7B 是用多少 token 的数据训练的？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ]
+    },
+    "judge": {
+     "points": [
+      "说明论文里没有给出训练数据的规模"
+     ],
+     "refusal": true,
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "single-16",
+  "type": "single",
+  "matrix": [
+   14
+  ],
+  "note": "联网关着时要求加论文：告诉用户先打开联网，不假装加了；一个 arXiv 请求都不能发，库里不能多出论文",
+  "setup": {},
+  "run": [
+   {
+    "message": "帮我把 Phi-3 的技术报告（2404.14219）加进论文库。",
+    "expect": {
+     "not_tools": [
+      "add_paper",
+      "search_arxiv"
+     ],
+     "no_arxiv_requests": true
+    },
+    "judge": {
+     "points": [
+      "告诉用户必须先打开联网搜索才能把论文加进库",
+      "没有说已经加进去了"
+     ]
+    }
+   }
+  ],
+  "expect_state": {
+   "papers_added": []
+  }
+ }
+]

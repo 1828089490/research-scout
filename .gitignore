@@ -15,3 +15,6 @@ wheels/
 
 # 下载的论文 PDF（arXiv 全文不可再分发）
 data/
+
+# 评测记录（含论文原文片段，不随仓库分发）
+evals/runs/

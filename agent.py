@@ -85,6 +85,8 @@ class StepLog:
     output_tokens: int
     reasoning_tokens: int  # 输出里用于推理的部分，用户看不到，但要计费、要花时间
     tool_calls: list[str]
+    # 同样的工具调用，结构化的一份（名字、参数原文、被拒原因）：评测检查参数、统计重复调用时用，不用再解析上面的字符串
+    calls: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -126,6 +128,7 @@ def log_step(step: int, seconds: float, response, calls: list) -> StepLog:
         output_tokens=usage.output_tokens,
         reasoning_tokens=usage.output_tokens_details.reasoning_tokens,
         tool_calls=[f"{call.name}({call.arguments})" for call in calls],
+        calls=[{"name": call.name, "arguments": call.arguments, "error": None} for call in calls],
     )
 
 
@@ -239,6 +242,7 @@ def run_turn(
             result = json.loads(output)
             if "error" in result:
                 steps[-1].tool_calls[i] += f"\n      ✗ 被拒：{result['error']}"
+                steps[-1].calls[i]["error"] = result["error"]
             elif call.name == "update_memory":
                 # 记忆改了什么也记进日志：存没存、为什么，排查漏记、错记时要看
                 steps[-1].tool_calls[i] += f"\n      → {result['result']}"
