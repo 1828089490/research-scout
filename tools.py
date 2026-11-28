@@ -8,14 +8,17 @@ import inspect
 import json
 import os
 import re
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from uuid import UUID
 
+import httpx
 import psycopg
 import tiktoken
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from arxiv_client import build_search_query, search_arxiv
 from display import to_internal
 from embedder import build_headings, section_path
 from memory import update_memory
@@ -42,38 +45,46 @@ class ToolError(Exception):
 @dataclass
 class Source:
     # 一个引用编号指向的来源；link 是给前端的跳转链接，不发给模型。
-    # content 是块的原文：以后的轮次要用（滑动窗口里最近一轮带上被引用的块、read_turns）
-    chunk_id: int
+    # content 是原文：以后的轮次要用（滑动窗口里最近一轮带上被引用的块、read_turns）
+    chunk_id: int | None  # 摘要没有对应的块，是 None
     arxiv_id: str
     title: str
     section: str | None
     link: str | None
     content: str
+    # chunk：论文库里的一个块；abstract：search_arxiv 返回的 arXiv 摘要，论文不一定在库里。
+    # 有默认值，以前存进数据库的快照没有这个字段，装回来时照样能用
+    kind: str = "chunk"
+
+    @property
+    def key(self) -> str:
+        # 判断"是不是同一个来源"：同一个块、或者同一篇论文的摘要，再出现时沿用原来的编号
+        return f"abstract:{self.arxiv_id}" if self.kind == "abstract" else f"chunk:{self.chunk_id}"
 
 
 class Citations:
-    """给工具返回的每个块分配引用编号。同一个块再次出现时，沿用原来的编号。"""
+    """给工具返回的每个来源（块或摘要）分配引用编号。同一个来源再次出现时，沿用原来的编号。"""
 
     def __init__(self, start: int = 1):
         self.next_number = start
         self.sources: dict[int, Source] = {}  # 编号 -> 来源
-        self._by_chunk: dict[int, int] = {}  # chunk_id -> 编号
+        self._by_key: dict[str, int] = {}  # Source.key -> 编号
         # 这一轮工具返回过原文的编号（编号表每轮从数据库重新装入，所以只记这一轮的）；回答检查要用
         self.returned_this_turn: set[int] = set()
 
     def number_for(self, source: Source) -> int:
-        if source.chunk_id not in self._by_chunk:
-            self._by_chunk[source.chunk_id] = self.next_number
+        if source.key not in self._by_key:
+            self._by_key[source.key] = self.next_number
             self.sources[self.next_number] = source
             self.next_number += 1
-        number = self._by_chunk[source.chunk_id]
+        number = self._by_key[source.key]
         self.returned_this_turn.add(number)
         return number
 
     def add_known(self, number: int, source: Source) -> None:
         # 装入以前轮次已经分配过的编号
         self.sources[number] = source
-        self._by_chunk[source.chunk_id] = number
+        self._by_key[source.key] = number
         self.next_number = max(self.next_number, number + 1)
 
 
@@ -82,8 +93,10 @@ class ConversationInfo:
     # read_turns 要知道的对话信息；新对话（第 1 轮）没有这些，ToolContext 里是 None
     id: UUID
     current_turn: int  # 当前是第几轮
-    window_turns: set[int] = field(default_factory=set)  # 原文已经在上下文里的轮次（D2 窗口）
+    window_turns: set[int] = field(default_factory=set)  # 问答原文已经在上下文里的轮次（D2 窗口）
     mapping: dict[int, int] = field(default_factory=dict)  # 内部编号 -> 显示编号，把用户问题里的【k】换回内部编号
+    # 原文已经放进上下文的引用编号（D2 区"上一轮回答引用的原文"）。窗口里其他轮次引用的原文不在上下文里
+    cited_in_context: set[int] = field(default_factory=set)
 
 
 @dataclass
@@ -96,6 +109,10 @@ class ToolContext:
     conversation: ConversationInfo | None = None
     # 这个对话最近几条用户的原话（含这一轮的问题），update_memory 判断时只看这些
     user_messages: list[str] = field(default_factory=list)
+    # search_arxiv 搜到的论文，由程序直接交给前端显示成卡片（不经过模型）；一轮里搜几次都累积在这里
+    arxiv_results: list[dict] = field(default_factory=list)
+    # 前端的"联网搜索"开关。关着时 search_arxiv 根本不在工具列表里（agent.py）；这里再兜一层
+    web_search: bool = False
 
 
 def normalize_arxiv_id(arxiv_id: str) -> str:
@@ -220,6 +237,131 @@ def run_search_library(
     return result
 
 
+# ---------- search_arxiv ----------
+
+SEARCH_ARXIV_MAX_QUERIES = 3  # arXiv 每 3 秒只能请求一次，一组关键词就要多等约 3 秒
+SEARCH_ARXIV_MAX_RESULTS = 10  # 一篇摘要约 200 个英文单词，10 篇约 3,000 词元
+ARXIV_ABS_URL = "https://arxiv.org/abs/{arxiv_id}"
+
+SEARCH_ARXIV = {
+    "name": "search_arxiv",
+    "description": (
+        "去 arXiv 上搜论文，返回最多 10 篇的标题、作者、年份和摘要，每篇带引用编号。"
+        "论文库里查不到相关内容，或者用户要找库里没有的论文时使用。"
+        "搜到的论文会由程序以卡片的形式直接显示给用户，回答里不用逐篇列出，只说哪几篇和问题相关、为什么。"
+        "arXiv 按关键词匹配，不懂语义：queries 每组写 2–5 个英文关键词，不要写成句子；每个词都必须出现，词越多结果越少。"
+        f"想从不同角度找时可以写几组，最多 {SEARCH_ARXIV_MAX_QUERIES} 组，每多一组要多等约 3 秒。"
+        "用户提过发表时间的范围时，用 year_from、year_to 限定，含首尾两年；没提就填 null。"
+        "in_library 为 true 的论文已经在论文库里，要看正文就用 search_library。"
+        "摘要只能支撑“这篇论文做了什么”这一层的说法，方法细节要看正文。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "queries": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": '一到三组英文关键词，如 ["adaptive retrieval timing", "active retrieval generation"]',
+            },
+            "year_from": {"type": ["integer", "null"], "description": "只要这一年及以后发表的论文，如 2023；不限定就填 null"},
+            "year_to": {"type": ["integer", "null"], "description": "只要这一年及以前发表的论文，如 2024；不限定就填 null"},
+        },
+        "required": ["queries", "year_from", "year_to"],
+        "additionalProperties": False,
+    },
+}
+
+
+def in_years(year: int, year_from: int | None, year_to: int | None) -> bool:
+    return (year_from is None or year >= year_from) and (year_to is None or year <= year_to)
+
+
+def round_robin(result_lists: list[list[dict]], limit: int) -> list[dict]:
+    """几组搜索结果轮流取：先取每组的第 1 篇，再取每组的第 2 篇……按 arxiv_id 去重，取满 limit 篇为止。
+
+    不把第一组排完再排第二组：那样第一组就可能占满名额，其他角度的结果一篇也进不来。
+    """
+    merged, seen = [], set()
+    for i in range(max((len(r) for r in result_lists), default=0)):
+        for results in result_lists:
+            if i < len(results) and results[i]["arxiv_id"] not in seen:
+                seen.add(results[i]["arxiv_id"])
+                merged.append(results[i])
+                if len(merged) == limit:
+                    return merged
+    return merged
+
+
+def author_text(authors: list[str]) -> str:
+    return ", ".join(authors[:3]) + (" et al." if len(authors) > 3 else "")
+
+
+def run_search_arxiv(ctx: ToolContext, queries: list[str], year_from: int | None = None, year_to: int | None = None) -> dict:
+    if not ctx.web_search:
+        raise ToolError("用户没有打开联网搜索，不能去 arXiv 搜。只根据论文库回答，并提示用户可以打开联网搜索")
+    check_years(year_from, year_to)
+    queries = list(dict.fromkeys(q.strip() for q in queries if q.strip()))
+    if not queries:
+        raise ToolError("queries 不能为空，至少写一组英文关键词")
+
+    result: dict = {}
+    if len(queries) > SEARCH_ARXIV_MAX_QUERIES:
+        # 能修就修：多出来的不搜，其余照常搜，再告诉模型
+        result["over_limit"] = f"一次最多搜 {SEARCH_ARXIV_MAX_QUERIES} 组关键词，{queries[SEARCH_ARXIV_MAX_QUERIES:]} 没有搜"
+        queries = queries[:SEARCH_ARXIV_MAX_QUERIES]
+
+    result_lists, failed = [], []
+    for query in queries:
+        search_query = build_search_query(query, year_from, year_to)
+        if search_query is None:
+            failed.append(f"{query!r}：没有英文关键词")
+            continue
+        try:
+            papers = search_arxiv(search_query, max_results=SEARCH_ARXIV_MAX_RESULTS)
+        except (httpx.HTTPError, ET.ParseError) as e:
+            # arXiv 连不上（重试过了）或返回的内容不对。和数据库出错不同，这里有退路：
+            # 模型可以只用论文库回答，所以交还模型，不让这一轮失败（Onyx 的 web_search 全部失败时也是交还模型）
+            failed.append(f"{query!r}：arXiv 请求失败（{type(e).__name__}）")
+            continue
+        # submittedDate 按哪个版本算不确定，这里再按第一版的发表时间筛一遍，和 search_library 的口径一致
+        result_lists.append([p for p in papers if in_years(p["published_at"].year, year_from, year_to)])
+
+    if not result_lists:
+        raise ToolError(
+            "这次没能搜 arXiv：" + "；".join(failed) + "。关键词要用英文；如果是 arXiv 请求失败，可以只根据论文库回答，并告诉用户 arXiv 暂时搜不了"
+        )
+    if failed:
+        result["failed"] = failed
+
+    papers = round_robin(result_lists, SEARCH_ARXIV_MAX_RESULTS)
+    ready = ready_papers(ctx.conn, [p["arxiv_id"] for p in papers])
+    shown = {card["arxiv_id"] for card in ctx.arxiv_results}
+    items = []
+    for p in papers:
+        link = ARXIV_ABS_URL.format(arxiv_id=p["arxiv_id"])
+        source = Source(None, p["arxiv_id"], p["title"], "arXiv 摘要", link, p["abstract"], kind="abstract")
+        item = {
+            "citation": ctx.citations.number_for(source),
+            "arxiv_id": p["arxiv_id"],
+            "title": p["title"],
+            "authors": author_text(p["authors"]),
+            "year": p["published_at"].year,
+            "in_library": p["arxiv_id"] in ready,
+            "abstract": p["abstract"],
+        }
+        items.append(item)
+        if p["arxiv_id"] not in shown:
+            # 给前端的卡片：和模型看到的内容一样，只是不要引用编号、要链接
+            ctx.arxiv_results.append({k: v for k, v in item.items() if k != "citation"} | {"link": link})
+            shown.add(p["arxiv_id"])
+
+    if not items:
+        years = f"{year_range_text(year_from, year_to)}发表的" if year_from is not None or year_to is not None else ""
+        result["note"] = f"没有搜到{years}论文。可以减少关键词、换个说法再搜。"
+    result["results"] = items
+    return result
+
+
 # ---------- read_section ----------
 
 READ_SECTION = {
@@ -320,7 +462,8 @@ READ_TURNS = {
         "读这个对话早期轮次的原文：用户当时的问题、当时的回答，以及回答引用的块的原文（编号沿用，可以继续引用）。"
         "对话本身的内容（你之前给过的表格、列表、结论，用户之前问过什么）只存在于对话记录里，论文库里查不到，要用这个工具读。"
         "压进摘要的轮次只剩要点：先在摘要里找到相关的轮次号再读；拿不准是哪一轮时，可以一次读几轮候选。"
-        f"上面对话里已经有原文的轮次不用读。一次最多 {READ_TURNS_MAX_COUNT} 轮，最多约 {READ_TURNS_MAX_TOKENS:,} 词元。"
+        "还在上面对话里的轮次，问答不重复返回，只返回当时引用的原文（上面已经给出的除外）。"
+        f"一次最多 {READ_TURNS_MAX_COUNT} 轮，最多约 {READ_TURNS_MAX_TOKENS:,} 词元。"
     ),
     "parameters": {
         "type": "object",
@@ -338,22 +481,39 @@ def count_tokens(text: str) -> int:
 
 
 def pick_turns(requested: list[int], info: ConversationInfo) -> dict:
-    """决定读哪几轮。返回 to_read（要读的）、in_context（原文已在上下文里）、missing（不存在）、over_limit（超出一次的上限）。"""
+    """决定读哪几轮。返回 to_read（整轮读：问答 + 引用的原文）、in_window（问答已在窗口里，只读引用的原文）、
+    missing（不存在）、over_limit（超出一次的上限）。
+
+    以前的假设是"在窗口里 = 原文在上下文里"，对问答成立，对被引用的原文不成立：
+    窗口里只有问答文字，引用的原文只给了上一轮的。所以窗口里的轮次也要能读，只是不重复问答。
+    """
     wanted = sorted(set(requested))
     exists = [t for t in wanted if 1 <= t < info.current_turn]
-    to_read = [t for t in exists if t not in info.window_turns]
+    picked = exists[:READ_TURNS_MAX_COUNT]
     return {
-        "to_read": to_read[:READ_TURNS_MAX_COUNT],
-        "in_context": [t for t in exists if t in info.window_turns],
+        "to_read": [t for t in picked if t not in info.window_turns],
+        "in_window": [t for t in picked if t in info.window_turns],
         "missing": [t for t in wanted if t not in exists],
-        "over_limit": to_read[READ_TURNS_MAX_COUNT:],
+        "over_limit": exists[READ_TURNS_MAX_COUNT:],
     }
 
 
-def format_turns(rows: list[tuple], mapping: dict[int, int], budget: int = READ_TURNS_MAX_TOKENS) -> dict:
-    """rows：[(轮次号, 问题, 回答, 引用快照)]，按轮次从早到晚。先放问答，再在剩余预算里放被引用块的原文。"""
+def format_turns(
+    rows: list[tuple],
+    mapping: dict[int, int],
+    budget: int = READ_TURNS_MAX_TOKENS,
+    window_turns: set[int] = frozenset(),
+    skip_numbers: set[int] = frozenset(),
+) -> dict:
+    """rows：[(轮次号, 问题, 回答, 引用快照)]，按轮次从早到晚。先放问答，再在剩余预算里放被引用来源的原文。
+
+    window_turns 里的轮次问答已经在上下文里，不重复，只放引用的原文；skip_numbers 是原文已经在上下文里的编号。
+    """
     turns, used, omitted_turns = [], 0, []
     for turn_index, question, answer, _ in rows:
+        if turn_index in window_turns:
+            turns.append({"turn": turn_index, "note": "这一轮的问答已经在上面的对话里，这里只返回当时引用的原文", "sources": []})
+            continue
         # 数据库里存的是用户的原始输入，其中的【k】是显示编号，换回内部编号；回答里本来就是内部编号
         item = {"turn": turn_index, "question": to_internal(question, mapping), "answer": answer, "sources": []}
         size = count_tokens(item["question"]) + count_tokens(answer)
@@ -363,10 +523,15 @@ def format_turns(rows: list[tuple], mapping: dict[int, int], budget: int = READ_
         turns.append(item)
         used += size
 
-    # 被引用块的原文：同一个编号在几轮里都被引用时只放一次；放不下的记下编号
-    seen, omitted_sources = set(), []
+    # 被引用来源的原文：同一个编号在几轮里都被引用时只放一次；已经在上下文里的不放；放不下的记下编号
+    seen, omitted_sources = set(skip_numbers), []
     citations_of = {turn_index: citations for turn_index, _, _, citations in rows}
     for item in turns:
+        if item["turn"] in window_turns:
+            if not citations_of[item["turn"]]:
+                item["note"] = "这一轮的问答已经在上面的对话里，这一轮没有引用任何来源"
+            elif all(int(n) in skip_numbers for n in citations_of[item["turn"]]):
+                item["note"] = "这一轮的问答和引用的原文都已经在上面的上下文里"
         for number, source in sorted(citations_of[item["turn"]].items(), key=lambda kv: int(kv[0])):
             number = int(number)
             if number in seen:
@@ -401,25 +566,23 @@ def run_read_turns(ctx: ToolContext, turns: list[int]) -> dict:
         raise ToolError("turns 不能为空")
 
     picked = pick_turns(turns, info)
-    if not picked["to_read"] and not picked["in_context"]:
+    if not picked["to_read"] and not picked["in_window"]:
         raise ToolError(f"没有第 {'、'.join(map(str, picked['missing']))} 轮。这个对话目前有第 1–{info.current_turn - 1} 轮")
 
-    result = {"turns": []}
-    if picked["to_read"]:
-        rows = ctx.conn.execute(
-            """
-            SELECT turn_index, question, answer, citations FROM turns
-            WHERE conversation_id = %s AND turn_index = ANY(%s)
-            ORDER BY turn_index
-            """,
-            (info.id, picked["to_read"]),
-        ).fetchall()
-        result = format_turns(rows, info.mapping)
-        # read_turns 返回了这些编号的原文，这一轮可以引用
-        ctx.citations.returned_this_turn.update(s["citation"] for item in result["turns"] for s in item["sources"])
-    # 能修就修：多读的、不存在的、已在上下文里的，都照常处理其余的，再告诉模型
-    if picked["in_context"]:
-        result["in_context"] = f"第 {'、'.join(map(str, picked['in_context']))} 轮的原文已经在上面的对话里，没有重复返回"
+    rows = ctx.conn.execute(
+        """
+        SELECT turn_index, question, answer, citations FROM turns
+        WHERE conversation_id = %s AND turn_index = ANY(%s)
+        ORDER BY turn_index
+        """,
+        (info.id, picked["to_read"] + picked["in_window"]),
+    ).fetchall()
+    result = format_turns(
+        rows, info.mapping, window_turns=set(picked["in_window"]), skip_numbers=info.cited_in_context
+    )
+    # read_turns 返回了这些编号的原文，这一轮可以引用
+    ctx.citations.returned_this_turn.update(s["citation"] for item in result["turns"] for s in item["sources"])
+    # 能修就修：多读的、不存在的，都照常处理其余的，再告诉模型
     if picked["missing"]:
         result["missing"] = f"没有第 {'、'.join(map(str, picked['missing']))} 轮"
     if picked["over_limit"]:
@@ -458,9 +621,10 @@ def run_update_memory(ctx: ToolContext, note: str) -> dict:
 
 # ---------- 工具表和统一入口 ----------
 
-TOOL_SPECS = [SEARCH_LIBRARY, READ_SECTION, READ_TURNS, UPDATE_MEMORY]
+TOOL_SPECS = [SEARCH_LIBRARY, SEARCH_ARXIV, READ_SECTION, READ_TURNS, UPDATE_MEMORY]
 RUNNERS = {
     "search_library": run_search_library,
+    "search_arxiv": run_search_arxiv,
     "read_section": run_read_section,
     "read_turns": run_read_turns,
     "update_memory": run_update_memory,

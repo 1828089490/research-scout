@@ -24,7 +24,10 @@ class ConversationNotFound(Exception):
     pass
 
 
-def ask(conn: psycopg.Connection, client: OpenAI, conversation_id: UUID | None, question: str) -> dict:
+def ask(
+    conn: psycopg.Connection, client: OpenAI, conversation_id: UUID | None, question: str, web_search: bool = False
+) -> dict:
+    """web_search：前端的"联网搜索"开关，打开时 Agent 才能去 arXiv 搜。每一轮单独传，用户可以随时切换"""
     if conversation_id is None:
         citations, answers = Citations(), []
     elif conversation_exists(conn, conversation_id):
@@ -37,7 +40,7 @@ def ask(conn: psycopg.Connection, client: OpenAI, conversation_id: UUID | None, 
     # 发给模型的问题：用户写的【k】换回内部编号，再带上轮次标记；存进数据库的是用户的原始输入
     internal_question = to_internal(question, mapping)
     conversation = (
-        ConversationInfo(conversation_id, history.turn_index, set(history.window_turns), mapping)
+        ConversationInfo(conversation_id, history.turn_index, set(history.window_turns), mapping, history.cited_numbers)
         if conversation_id
         else None
     )
@@ -52,9 +55,12 @@ def ask(conn: psycopg.Connection, client: OpenAI, conversation_id: UUID | None, 
         user_messages=[*history.recent_questions, question],
         cited_numbers=history.cited_numbers,
         requirement_texts=history.requirement_texts,
+        web_search=web_search,
     )
     # 回答生成之后才写库：中途出错时不会留下一个只有问题、没有回答的对话
-    conversation_id, turn_index = save_turn(conn, conversation_id, question, result.answer, result.cited)
+    conversation_id, turn_index = save_turn(
+        conn, conversation_id, question, result.answer, result.cited, search_results=result.arxiv_results
+    )
 
     # 给用户看的回答和引用列表：换成显示编号（加上这一轮新引用的来源），引用列表按显示编号排列
     mapping = display_mapping(answers + [result.answer])
@@ -65,9 +71,11 @@ def ask(conn: psycopg.Connection, client: OpenAI, conversation_id: UUID | None, 
         "answer": to_display(result.answer, mapping),
         # 回答里用到的来源，前端用 link 跳到 arXiv 原文的对应位置
         "citations": [
-            {"number": mapping[n], "arxiv_id": s.arxiv_id, "title": s.title, "section": s.section, "link": s.link}
+            {"number": mapping[n], "arxiv_id": s.arxiv_id, "title": s.title, "section": s.section, "link": s.link, "kind": s.kind}
             for n, s in sorted(result.cited.items(), key=lambda item: mapping[item[0]])
         ],
+        # search_arxiv 搜到的全部论文，前端直接显示成卡片；哪几篇相关，看回答里的引用
+        "arxiv_results": result.arxiv_results,
         "steps": len(result.steps),
         # 每一步调用了哪些工具：方便排查，以后前端也可以显示"正在检索……"
         "tool_calls": [call for step in result.steps for call in step.tool_calls],
@@ -85,6 +93,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="在命令行里连续对话，每轮显示引用、工具调用、耗时和摘要情况")
     parser.add_argument("--conversation", type=UUID, help="接着一个已有的对话")
     parser.add_argument("--small-window", action="store_true", help="测试用：窗口高低水位改成 800 / 400，几轮就能触发摘要")
+    parser.add_argument("--web", action="store_true", help="打开联网搜索：Agent 可以用 search_arxiv 去 arXiv 上找论文")
     parser.add_argument("--log", help="把屏幕上的输出（包括你输入的问题）同时追加写进这个 UTF-8 文件")
     args = parser.parse_args()
     if args.log:
@@ -109,6 +118,7 @@ if __name__ == "__main__":
         context.WINDOW_HIGH_TOKENS, context.WINDOW_LOW_TOKENS = 800, 400
 
     load_dotenv()
+    print(f"联网搜索：{'打开（Agent 可以去 arXiv 搜）' if args.web else '关闭（加 --web 打开）'}")
     conversation_id = args.conversation
     client = OpenAI()
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
@@ -123,7 +133,7 @@ if __name__ == "__main__":
                 break
             if not question:
                 continue
-            r = ask(conn, client, conversation_id, question)
+            r = ask(conn, client, conversation_id, question, web_search=args.web)
             conversation_id = r["conversation_id"]
             print(f"\n{'─' * 20} 第 {r['turn_index']} 轮 · {r['steps']} 步 · {r['seconds']} 秒 {'─' * 20}")
             if r["compressed_turns"]:
@@ -139,6 +149,14 @@ if __name__ == "__main__":
                 print(f"[回答检查] 发现问题，已重写一次：{p}")
             for p in r["check_remaining"]:
                 print(f"[回答检查] 最终回答仍有：{p}")
+            if r["arxiv_results"]:
+                # 前端做出来之前，先在命令行里模拟卡片
+                print(f"\n[arXiv 搜索结果] 共 {len(r['arxiv_results'])} 篇：")
+                for card in r["arxiv_results"]:
+                    mark = " · 已在论文库里" if card["in_library"] else ""
+                    print(f"  ┌ {card['year']} · {card['title']}")
+                    print(f"  │ {card['authors']} · {card['arxiv_id']}{mark}")
+                    print(f"  └ {card['link']}  {card['abstract'][:80]}……")
             print(f"\n助手：\n{r['answer']}")
             if r["citations"]:
                 print("\n引用：")

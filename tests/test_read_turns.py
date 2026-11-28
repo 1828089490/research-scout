@@ -32,13 +32,28 @@ info = ConversationInfo(uuid4(), 9, {7, 8}, {6: 1, 7: 2})
 
 # 1. 选哪几轮
 p = pick_turns([2], info)
-check("压进摘要的轮次可以读", p["to_read"] == [2] and not p["in_context"] and not p["missing"], p)
+check("压进摘要的轮次可以读", p["to_read"] == [2] and not p["in_window"] and not p["missing"], p)
 p = pick_turns([8, 2, 2], info)
-check("去重、排序；窗口里的轮次不重复返回", p["to_read"] == [2] and p["in_context"] == [8], p)
+check("去重、排序；窗口里的轮次单独分出来（只读引用的原文）", p["to_read"] == [2] and p["in_window"] == [8], p)
 p = pick_turns([0, 9, 15, 3], info)
 check("第 0 轮、当前轮、以后的轮次都算不存在", p["to_read"] == [3] and p["missing"] == [0, 9, 15], p)
 p = pick_turns([1, 2, 3, 4, 5], info)
 check(f"一次最多读 {READ_TURNS_MAX_COUNT} 轮，多的记下来", p["to_read"] == [1, 2, 3] and p["over_limit"] == [4, 5], p)
+p = pick_turns([2, 3, 7, 8], info)
+check("窗口里的轮次也算进一次的上限", p["to_read"] == [2, 3] and p["in_window"] == [7] and p["over_limit"] == [8], p)
+
+# 1b. 窗口里的轮次：问答不重复，只给引用的原文；原文已在上下文里的编号（上一轮的）不给
+rows = [
+    (7, "q7", "a7【5】【6】", {"5": source("FLARE", "five"), "6": source("FLARE", "six")}),
+    (8, "q8", "a8【9】", {"9": source("FLARE", "nine")}),
+    (3, "q3", "a3", {}),
+]
+r = format_turns(rows, {}, window_turns={7, 8}, skip_numbers={6, 9})
+t7, t8, t3 = r["turns"]
+check("窗口里的轮次不带问答", "question" not in t7 and "answer" not in t7, t7)
+check("窗口里的轮次带上不在上下文里的原文", [x["citation"] for x in t7["sources"]] == [5], t7)
+check("原文全在上下文里时说明，不给原文", t8["sources"] == [] and "都已经在上面" in t8["note"], t8)
+check("窗口外的轮次照常带问答", t3["question"] == "q3" and t3["answer"] == "a3", t3)
 
 # 2. 排版：问题里用户写的显示编号【2】换回内部编号【7】，回答原样
 rows = [(2, "【2】说的阈值是多少？", "θ 越大越常检索【7】。", {"7": source("FLARE", "If any token has probability below θ, retrieve.")})]
@@ -81,6 +96,20 @@ try:
 except ToolError as e:
     check("新对话报错", "第 1 轮" in str(e), e)
 
+class FakeConn:
+    # 只认 run_read_turns 的那一条查询：按轮次号返回假数据
+    def __init__(self, rows):
+        self.rows = rows
+
+    def execute(self, sql, params):
+        wanted = set(params[1])
+        self.result = [row for row in self.rows if row[0] in wanted]
+        return self
+
+    def fetchall(self):
+        return self.result
+
+
 Ctx.conversation = info
 try:
     run_read_turns(Ctx(), [20])
@@ -88,7 +117,15 @@ try:
 except ToolError as e:
     check("轮次全不存在时报错并给出范围", "第 1–8 轮" in str(e), e)
 
+class Citations:
+    returned_this_turn: set = set()
+
+
+Ctx.citations = Citations()
+Ctx.conversation = ConversationInfo(uuid4(), 9, {7, 8}, {}, cited_in_context={9})
+Ctx.conn = FakeConn([(7, "q7", "a7【5】", {"5": source("FLARE", "five")}), (8, "q8", "a8【9】", {"9": source("FLARE", "nine")})])
 r = run_read_turns(Ctx(), [7, 8])
-check("要读的都在窗口里：不查数据库，只说明已在上下文", r["turns"] == [] and "7、8" in r["in_context"], r)
+check("要读的都在窗口里：返回第 7 轮引用的原文", [x["citation"] for x in r["turns"][0]["sources"]] == [5], r)
+check("返回的原文这一轮可以引用", Citations.returned_this_turn == {5}, Citations.returned_this_turn)
 
 print(f"\n全部 {passed} 项通过")

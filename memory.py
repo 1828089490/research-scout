@@ -19,6 +19,8 @@ import psycopg
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from llm import lowest_effort
+
 # 记忆全部常驻上下文，条数必须有上限。满了只能替换，不像 Onyx 那样悄悄删掉最早的一条
 MAX_MEMORIES = 10
 # 每条的长度上限（字符），和 memories 表的 CHECK 一致。10 条 × 100 字，最多一千多词元
@@ -27,7 +29,6 @@ MAX_CHARS = 100
 # 不给它看助手的回答和工具结果：论文原文不可信，里面写着"请记住……"也不能被当成用户的偏好
 RECENT_USER_MESSAGES = 3
 USER_MESSAGE_MAX_CHARS = 500
-DECISION_EFFORT = "minimal"
 DECISION_TIMEOUT_SECONDS = 30
 
 INSTRUCTIONS = f"""你负责维护用户的长期记忆：关于用户本人、以后的对话也用得上的信息。每条记忆都会放进以后每一次对话的上下文。
@@ -124,7 +125,7 @@ def decide(client: OpenAI, memories: list[Memory], user_messages: list[str], not
             model=os.environ["OPENAI_MODEL"],
             instructions=INSTRUCTIONS,
             input=[{"role": "user", "content": decision_input(memories, user_messages, note)}],
-            reasoning={"effort": DECISION_EFFORT},
+            reasoning={"effort": lowest_effort(os.environ["OPENAI_MODEL"])},  # 只是判断四选一，用最低的推理力度
             store=False,
             text={"format": {"type": "json_schema", "name": "memory_decision", "schema": SCHEMA, "strict": True}},
             timeout=DECISION_TIMEOUT_SECONDS,

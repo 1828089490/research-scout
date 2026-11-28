@@ -20,7 +20,7 @@ from conversations import ENCODING, Turn, load_answers, load_citations, load_sum
 from display import display_mapping, to_internal
 from memory import load_memories, render_profile
 from summarizer import SummaryError, render_summary, summarize
-from tools import Citations
+from tools import Citations, ready_papers
 
 CATALOG_MAX_TOKENS = 1000
 # D2 的高低水位，只算问题和回答的词元：超过高水位时，把最早的几轮压进摘要，直到降到低水位。
@@ -87,21 +87,39 @@ def split_window(turns: list[Turn]) -> tuple[list[Turn], list[Turn]]:
     return list(reversed(keep)), list(reversed(turns[len(keep):]))
 
 
-def format_cited(turn: Turn) -> str:
-    # 最近一轮回答引用的原文：用户追问"【5】说的是什么"时，模型不用重新检索
+def format_cited(turn: Turn) -> tuple[str, set[int]]:
+    """最近一轮回答引用的原文：用户追问"【5】说的是什么"时，模型不用重新检索。
+
+    返回（文字，原文真正放进来的编号）。超出上限没放进来的编号不算：回答检查不把它们当成"看得到原文"，
+    read_turns 也照样会返回它们的原文。
+    """
     parts = [f"第 {turn.turn_index} 轮回答引用的原文（编号沿用，可以继续引用）："]
     used = count_tokens(parts[0])
-    omitted = []
+    omitted, shown = [], set()
     for number, source in sorted(turn.citations.items(), key=lambda item: int(item[0])):
         part = f"【{number}】{source['title']} ({source['arxiv_id']}) · {source['section']}\n{source['content']}"
         if len(parts) > 1 and used + count_tokens(part) > CITED_MAX_TOKENS:
             omitted.append(number)
             continue
         parts.append(part)
+        shown.add(int(number))
         used += count_tokens(part)
     if omitted:
-        parts.append(f"（编号 {'、'.join(omitted)} 的原文超出了长度上限，没有放进来）")
-    return "\n\n".join(parts)
+        parts.append(f"（编号 {'、'.join(omitted)} 的原文超出了长度上限，没有放进来，需要时可以用 read_turns 读）")
+    return "\n\n".join(parts), shown
+
+
+def summary_marks(conn: psycopg.Connection, summary: dict, citations: Citations) -> tuple[set[int], dict[str, bool]]:
+    """摘要渲染时要加的两种标记，由程序查事实得出（见 summarizer.render_summary）：
+    来源是 arXiv 摘要的编号；不在论文库里的论文 -> 是否只看过摘要（这个对话里没引用过它正文的块）。
+    论文在不在库每轮现查：用 add_paper 加进来以后，标记就自动消失。
+    """
+    abstract_numbers = {n for n, s in citations.sources.items() if s.kind == "abstract"}
+    paper_ids = [p["arxiv_id"] for p in summary["papers"]]
+    ready = ready_papers(conn, paper_ids) if paper_ids else {}
+    chunk_papers = {s.arxiv_id for s in citations.sources.values() if s.kind == "chunk"}
+    missing = {a: a not in chunk_papers for a in paper_ids if a not in ready}
+    return abstract_numbers, missing
 
 
 def build_history(
@@ -143,7 +161,8 @@ def build_history(
         history.summary_seconds = time.perf_counter() - start
 
     if summary:
-        messages.append({"role": "developer", "content": render_summary(summary, through)})
+        abstract_numbers, missing_papers = summary_marks(conn, summary, citations)
+        messages.append({"role": "developer", "content": render_summary(summary, through, abstract_numbers, missing_papers)})
     if keep and keep[0].turn_index > through + 1:
         # 有几轮既不在摘要里、也不在窗口里（摘要失败或只是预览），让模型知道它们存在
         messages.append(
@@ -163,8 +182,8 @@ def build_history(
         messages.append({"role": "user", "content": f"[第 {turn.turn_index} 轮] {question}"})
         messages.append({"role": "assistant", "content": turn.answer})
     if keep and keep[-1].citations:
-        messages.append({"role": "developer", "content": format_cited(keep[-1])})
-        history.cited_numbers = {int(n) for n in keep[-1].citations}
+        text, history.cited_numbers = format_cited(keep[-1])
+        messages.append({"role": "developer", "content": text})
     return history
 
 

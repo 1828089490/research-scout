@@ -92,8 +92,13 @@ def save_turn(
     question: str,
     answer: str,
     cited: dict[int, Source],
+    search_results: list[dict] | None = None,
 ) -> tuple[UUID, int]:
-    """把一轮问答写进数据库；conversation_id 为 None 时先新建对话。返回（对话 id，第几轮）。"""
+    """把一轮问答写进数据库；conversation_id 为 None 时先新建对话。返回（对话 id，第几轮）。
+
+    search_results 是这一轮 search_arxiv 搜到的论文（前端的卡片），只给前端重新打开对话时显示，
+    从来不读回上下文、也不交给摘要：工具结果只活一轮，以后还要用的只有被引用来源的快照。
+    """
     tokens = len(ENCODING.encode(question)) + len(ENCODING.encode(answer))
     # 存的是来源的完整快照（含原文），而不只是 chunk_id：
     # 论文有新版本时 ingest.py 会删掉旧块重新切，旧的 chunk_id 就不存在了，历史引用不能跟着失效
@@ -115,10 +120,10 @@ def save_turn(
         ).fetchone()[0]
         conn.execute(
             """
-            INSERT INTO turns (conversation_id, turn_index, question, answer, citations, tokens)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            INSERT INTO turns (conversation_id, turn_index, question, answer, citations, tokens, search_results)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             """,
-            (conversation_id, turn_index, question, answer, citations, tokens),
+            (conversation_id, turn_index, question, answer, citations, tokens, Jsonb(search_results) if search_results else None),
         )
         conn.execute("UPDATE conversations SET updated_at = now() WHERE id = %s", (conversation_id,))
     return conversation_id, turn_index

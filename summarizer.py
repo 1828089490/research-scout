@@ -15,14 +15,14 @@ from openai import OpenAI
 
 from conversations import ENCODING, Turn, load_answers, load_citations, load_summary, load_window_turns
 from display import display_mapping, to_internal
+from llm import lowest_effort
 
 logger = logging.getLogger(__name__)
 
 # D1 的上限。长度不靠模型控制（实测它数不准词元，要求"不超过 400 词元"时两次都写到了 500 多），
 # 而是由程序在保存前删减：超过上限时，从最早的结论开始删，话题和轮次号保留
 SUMMARY_MAX_TOKENS = 1000
-# 写摘要不需要多少推理，用最低的推理力度，减少触发压缩那一轮的等待
-SUMMARY_EFFORT = "minimal"
+# 写摘要不需要多少推理，用这个模型支持的最低推理力度（llm.lowest_effort），减少触发压缩那一轮的等待
 SUMMARY_TIMEOUT_SECONDS = 60
 
 # 摘要的固定结构（文档第 4 节）。用 Structured Outputs 的 strict 模式，模型输出一定符合这个结构
@@ -94,23 +94,74 @@ INSTRUCTIONS = """你负责维护一个论文调研对话的摘要。输入是�
 - 用户后来取消的要求，从 requirements 里删掉；改了的，换成新的说法，turn 改成最新那一轮。
 - requirements 只记用户自己提出的要求，不记助手的建议。
 - 每条结论不超过 60 个字，整份摘要尽量控制在 600 字以内：越早的话题写得越粗，最后可以只剩"话题 + 轮次号"。
+- 在 arXiv 上找论文的轮次（来源标着"arXiv 摘要"）：话题里写明当时的搜索范围，如"在 arXiv 上找 2024 年以后关于检索时机的论文"；papers 和结论只记回答里引用或推荐的论文，不记搜索结果清单；依据是摘要的结论只写到"这篇论文做了什么"，不要写成方法细节。
 - 用简体中文。"""
 
 
 CITATION_MARK = re.compile(r"【\d+】")
+# requirements 必须是用户自己说的：这条要求的"两字片段"至少有这么大比例出现在它标的那一轮用户的问题里。
+# 实测：助手在回答末尾的建议被记成要求时只有 0.14（它复述了用户的问题，所以重合的片段不少，但只占它自己的一小部分）；
+# 用户原话 1.00，略改写 0.50，改写较多的 0.25。门槛定在两者之间，宁可放过改写得很厉害的真要求，也要拦住助手的话
+REQUIREMENT_MIN_COVERAGE = 0.2
 
 
 class SummaryError(Exception):
     """摘要没能生成：超时、连不上，或两次校验都没通过。调用方走退路，下一轮再试。"""
 
 
+def char_bigrams(text: str) -> set[str]:
+    # 去掉空格和标点后，相邻两个字（或字母、数字）组成的片段；中英文都适用，不需要分词
+    chars = re.sub(r"[\W_]+", "", text.lower())
+    return {chars[i : i + 2] for i in range(len(chars) - 1)}
+
+
+def coverage(text: str, source: str) -> float:
+    # text 的片段里，有多大比例出现在 source 里
+    grams = char_bigrams(text)
+    return len(grams & char_bigrams(source)) / len(grams) if grams else 0.0
+
+
+def drop_unsourced_requirements(summary: dict, questions: dict[int, str]) -> list[dict]:
+    """去掉不是用户自己说的 requirements，返回被去掉的条目。
+
+    规则里写了"只记用户自己提出的要求，不记助手的建议"，模型仍可能把助手在回答末尾的"如果你想，我可以……"记成要求；
+    记错的要求以后每一轮都会被当成必须遵守的，所以由程序再检查一遍（和长期记忆一样：依据必须来自用户的原话）。
+    只检查这一批滑出窗口的轮次：旧摘要里的要求当初压缩时已经检查过，它们那一轮的问题这次也不在输入里。
+    """
+    kept, dropped = [], []
+    for r in summary.get("requirements", []):
+        question = questions.get(r["turn"])
+        if question is not None and coverage(r["text"], question) < REQUIREMENT_MIN_COVERAGE:
+            dropped.append(r)
+        else:
+            kept.append(r)
+    summary["requirements"] = kept
+    return dropped
+
+
 def turns_label(turns: list[int]) -> str:
     return "第 " + "、".join(str(t) for t in sorted(set(turns))) + " 轮"
 
 
-def render_summary(summary: dict, through_turn: int) -> str:
-    # 放进 D1 的文字版。比直接放 JSON 省词元，模型读起来也更顺
+def render_summary(
+    summary: dict,
+    through_turn: int,
+    abstract_numbers: set[int] | None = None,
+    missing_papers: dict[str, bool] | None = None,
+) -> str:
+    """放进 D1 的文字版。比直接放 JSON 省词元，模型读起来也更顺。
+
+    两种标记由程序根据事实加上，不交给写摘要的模型（它可能漏标）：
+    abstract_numbers：来源是 arXiv 摘要的引用编号。引用的来源全是摘要的结论，标"据摘要"，说明依据有多可靠；
+    missing_papers：不在论文库里的论文 -> 是否只看过摘要。标"不在论文库"，说明它的正文查不到。
+    论文后来加进了库，第二个标记自动消失；那条结论当时的依据仍然只是摘要，第一个标记保留。
+    """
+    abstract_numbers = abstract_numbers or set()
+    missing_papers = missing_papers or {}
     lines = [f"第 1–{through_turn} 轮已经压缩成下面的摘要，括号里是轮次号；需要细节时可以用 read_turns 按轮次号读原文："]
+    from_abstract = [c for c in summary["conclusions"] if c["citations"] and set(c["citations"]) <= abstract_numbers]
+    if from_abstract or any(p["arxiv_id"] in missing_papers for p in summary["papers"]):
+        lines.append("标着“据摘要”的结论只有 arXiv 摘要支撑，细节要读正文；标着“不在论文库”的论文，search_library 和 read_section 查不到它的正文。")
     # 以前存的摘要没有 requirements 这一项，用 get 兼容
     if summary.get("requirements"):
         lines.append("用户的要求（之后的回答都要遵守）：")
@@ -120,12 +171,17 @@ def render_summary(summary: dict, through_turn: int) -> str:
         lines += [f"- {t['title']}（{turns_label(t['turns'])}）" for t in summary["topics"]]
     if summary["papers"]:
         lines.append("涉及的论文：")
-        lines += [f"- {p['arxiv_id']} {p['title']}（{turns_label(p['turns'])}）" for p in summary["papers"]]
+        for p in summary["papers"]:
+            mark = ""
+            if p["arxiv_id"] in missing_papers:
+                mark = "；不在论文库，只看过摘要" if missing_papers[p["arxiv_id"]] else "；不在论文库"
+            lines.append(f"- {p['arxiv_id']} {p['title']}（{turns_label(p['turns'])}{mark}）")
     if summary["conclusions"]:
         lines.append("结论：")
         for c in summary["conclusions"]:
             marks = "".join(f"【{n}】" for n in c["citations"])
-            lines.append(f"- {c['text']}{marks}（第 {c['turn']} 轮）")
+            basis = "，据摘要" if c in from_abstract else ""
+            lines.append(f"- {c['text']}{marks}（第 {c['turn']} 轮{basis}）")
     if summary["open_questions"]:
         lines.append("还没解决的问题：")
         lines += [f"- {q}" for q in summary["open_questions"]]
@@ -232,7 +288,7 @@ def summarize(
                 model=os.environ["OPENAI_MODEL"],
                 instructions=INSTRUCTIONS,
                 input=[{"role": "user", "content": content}],
-                reasoning={"effort": SUMMARY_EFFORT},
+                reasoning={"effort": lowest_effort(os.environ["OPENAI_MODEL"])},
                 store=False,
                 text={"format": {"type": "json_schema", "name": "conversation_summary", "schema": SCHEMA, "strict": True}},
                 timeout=SUMMARY_TIMEOUT_SECONDS,
@@ -256,6 +312,10 @@ def summarize(
             # 编号只放在 citations 里，渲染时统一加在句末；模型若在正文里也写了，去掉，免得出现两遍
             for conclusion in summary["conclusions"]:
                 conclusion["text"] = CITATION_MARK.sub("", conclusion["text"]).strip()
+            # 不是用户说的要求直接去掉（不重试：重试多花几秒，而且去掉这一条不影响摘要其余部分），记日志以便发现误删
+            dropped = drop_unsourced_requirements(summary, {t.turn_index: t.question for t in turns})
+            for r in dropped:
+                logger.warning("摘要里的要求不是用户说的，已去掉（第 %d 轮）：%s", r["turn"], r["text"])
             return fit_to_budget(summary, max_turn)
     raise SummaryError("两次校验都没通过：" + "；".join(problems))
 

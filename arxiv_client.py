@@ -98,6 +98,29 @@ def search_arxiv(query: str, max_results: int = 5) -> list[dict]:
     return [parse_entry(e) for e in root.findall("atom:entry", NS)]
 
 
+# 查询语法里的运算符：模型写的关键词里如果碰巧有这些词，不能让它们变成运算符
+QUERY_OPERATORS = {"AND", "OR", "ANDNOT", "NOT", "TO"}
+
+
+def build_search_query(keywords: str, year_from: int | None = None, year_to: int | None = None) -> str | None:
+    """把模型写的英文关键词拼成 arXiv 的查询语法；一个可用的关键词都没有时返回 None。
+
+    每个词都要出现（AND），在标题、摘要、作者等所有字段里找（all:）。
+    只保留英文字母和数字：连字符、引号、括号在查询语法里有特殊含义，"long-context" 拆成 long、context 两个词。
+    年份用 submittedDate 先在 arXiv 那边缩小范围；它按哪个版本的提交时间算，文档没写，
+    所以调用方还要按第一版的发表时间（published）再筛一遍。
+    """
+    words = [w for w in re.split(r"[^0-9A-Za-z]+", keywords) if w and w.upper() not in QUERY_OPERATORS]
+    if not words:
+        return None
+    parts = [f"all:{w}" for w in words]
+    if year_from is not None or year_to is not None:
+        start = f"{year_from or 1991}01010000"
+        end = f"{year_to or 2100}12312359"
+        parts.append(f"submittedDate:[{start} TO {end}]")
+    return " AND ".join(parts)
+
+
 def fetch_paper(arxiv_id: str) -> dict | None:
     # 按编号获取一篇论文的元数据；编号不存在或格式不对时返回 None
     response = _get(ARXIV_API_URL, params={"id_list": arxiv_id})

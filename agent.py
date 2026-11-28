@@ -35,9 +35,10 @@ INSTRUCTIONS = """你是 research-scout，一个帮助用户调研学术论文�
 工作方式：
 - 用户在对话里提出的要求（回答的长度、格式、检索范围等），之后每一轮都要遵守，包括已经压进摘要的要求；前后说法不一致时，以后说的为准。
 - 先用工具查资料，再回答。论文库里的论文都是英文的，检索语句用英文写。
-- 用户提过发表时间的范围（"只看 2023 年以后的"），不论是在这次对话里、摘要里还是长期信息里，每次调用 search_library 都用 year_from、year_to 限定；用户点名要看范围外的某篇论文时除外。
+- 用户提过发表时间的范围（"只看 2023 年以后的"），不论是在这次对话里、摘要里还是长期信息里，每次调用 search_library 和 search_arxiv 都用 year_from、year_to 限定；用户点名要看范围外的某篇论文时除外。"X 年以后""X 年以来"包含 X 年本身，year_from 填 X；"X 年以前"包含 X 年，year_to 填 X。
 - 对比多篇论文时，按论文分别检索：每次检索的 arxiv_ids 只填一篇，不要指望一次检索同时覆盖几篇论文。
 - 检索到的段落不够完整时，用 read_section 读整节。
+- 追问以前提到过的论文或内容时，先用上下文里已有的原文（"某轮回答引用的原文"，包括 arXiv 摘要）；上下文里没有，就用 read_turns 读那一轮，它会带回当时引用的原文。不要为了找回以前见过的内容重新检索，也不要重新去 arXiv 搜。
 - 摘要里只有要点。用户问到已经压进摘要的内容的细节时，先在摘要里找到是哪几轮，再用 read_turns 读原文，不要凭摘要猜。用户说"你之前给的表""你之前说的"这类对话本身的内容，论文库里查不到，不要用 search_library 去找；拿不准是哪一轮时，先读几轮候选，读完还确定不了再问用户。
 - 不要重复做同样的检索。
 - 用户用"它""这个"等指代前面说过的内容时，结合对话历史来理解。
@@ -49,10 +50,26 @@ INSTRUCTIONS = """你是 research-scout，一个帮助用户调研学术论文�
 - 答案在图或表里时，说明是哪张图或哪张表，并标注它的编号。
 - 资料不足以回答时，直接说明还缺什么。可以补充常识性的背景，但要说明这部分不是来自论文库，也不标编号。"""
 
+# 联网搜索打开时追加到指令末尾（关着时 search_arxiv 不在工具列表里，指令里也不提它）
+WEB_SEARCH_ON = """
+联网搜索（用户已打开）：
+- 论文库里查不到相关内容，或者用户要找库里没有的论文时，用 search_arxiv 去 arXiv 上找。搜到的论文会以卡片的形式直接显示给用户，回答里不要逐篇列出，只说哪几篇和问题相关、为什么，并引用它们摘要的编号。
+- 摘要只能说明论文做了什么；方法细节要读正文。目前还不能把论文加进论文库，需要时告诉用户哪几篇值得加入。"""
+WEB_SEARCH_OFF = """
+联网搜索（用户没有打开）：论文库里查不到相关论文时如实说明；用户想找库里没有的论文，提示他可以打开联网搜索。"""
+
 LAST_STEP_REMINDER = "已经到了本轮的最后一步，不能再调用工具。请根据上面已经拿到的资料回答；资料不够的地方，直接说明还缺什么。"
 
 # 转换成 Responses API 要求的工具格式。strict=True：模型给出的参数一定符合 JSON Schema
 RESPONSES_TOOLS = [{"type": "function", "strict": True, **spec} for spec in TOOL_SPECS]
+WEB_TOOLS = {"search_arxiv"}  # 只有打开联网搜索时才给模型的工具
+
+
+def setup_for(web_search: bool) -> tuple[str, list[dict]]:
+    """这一轮的指令（A 区）和工具（B 区）。一轮之内每一步都一样，前缀缓存才能命中；
+    切换开关的那一轮 A、B 区变了，缓存不命中一次。开关很少切换，可以接受"""
+    tools = [t for t in RESPONSES_TOOLS if web_search or t["name"] not in WEB_TOOLS]
+    return INSTRUCTIONS + (WEB_SEARCH_ON if web_search else WEB_SEARCH_OFF), tools
 
 CITATION_PATTERN = re.compile(r"【(\d+)】")
 
@@ -77,14 +94,16 @@ class TurnResult:
     seconds: float
     check_problems: list[str] = field(default_factory=list)  # 回答检查第一次发现的问题；有的话已经重写过一次
     check_remaining: list[str] = field(default_factory=list)  # 最终回答仍有的问题和警告，只记日志
+    arxiv_results: list[dict] = field(default_factory=list)  # search_arxiv 搜到的论文，交给前端显示成卡片
 
 
-def call_model(client: OpenAI, model: str, items: list, effort: str, last_step: bool):
+def call_model(client: OpenAI, model: str, items: list, effort: str, last_step: bool, setup: tuple[str, list[dict]]):
+    instructions, tools = setup
     return client.responses.create(
         model=model,
-        instructions=INSTRUCTIONS,
+        instructions=instructions,
         input=items,
-        tools=RESPONSES_TOOLS,
+        tools=tools,
         # 最后一步禁止调用工具，逼模型给出回答
         tool_choice="none" if last_step else "auto",
         reasoning={"effort": effort},
@@ -130,6 +149,7 @@ def finish(answer: str, citations: Citations, steps: list[StepLog], turn_start: 
 def check_and_finish(
     client: OpenAI, model: str, items: list, effort: str, response, citations: Citations,
     steps: list[StepLog], turn_start: float, cited_numbers: set[int], limit: int | None,
+    setup: tuple[str, list[dict]],
 ) -> TurnResult:
     """回答检查（5b）：有问题就交还模型重写一次，不许调用工具；重写后的问题只记进日志，不再重写。"""
     answer = answer_text(response)
@@ -144,7 +164,7 @@ def check_and_finish(
     items.append({"role": "developer", "content": rewrite_message(report.problems)})
     start = time.perf_counter()
     # 重写算额外的一步（可能是第 7 步）：上限 6 步管的是查资料，重写只改写法，所以禁止调用工具
-    rewritten = call_model(client, model, items, effort, last_step=True)
+    rewritten = call_model(client, model, items, effort, last_step=True, setup=setup)
     items.extend(rewritten.output)
     steps.append(log_step(len(steps) + 1, time.perf_counter() - start, rewritten, []))
     steps[-1].tool_calls.append("（回答检查后重写）")
@@ -167,6 +187,7 @@ def run_turn(
     user_messages: list[str] | None = None,
     cited_numbers: set[int] | None = None,
     requirement_texts: list[str] | None = None,
+    web_search: bool = False,
 ) -> TurnResult:
     """跑一轮问答。
 
@@ -175,11 +196,13 @@ def run_turn(
     conversation：read_turns 要用的对话信息；新对话不传。
     user_messages：最近几条用户的原话（含这一轮），update_memory 判断时只看这些；不传就只用这一轮的问题。
     cited_numbers、requirement_texts：回答检查要用，上下文里给了原文的编号和用户的要求（由 context.py 算好）。
+    web_search：前端的"联网搜索"开关；打开时模型才能用 search_arxiv。
     """
     model = os.environ["OPENAI_MODEL"]
     if citations is None:
         citations = Citations()
-    ctx = ToolContext(conn, client, citations, conversation, user_messages or [question])
+    ctx = ToolContext(conn, client, citations, conversation, user_messages or [question], web_search=web_search)
+    setup = setup_for(web_search)
     # 这一轮发给模型的全部内容：历史 + 当前问题，之后每一步往后追加
     items: list = [*(history or []), {"role": "user", "content": question}]
     steps = []
@@ -190,7 +213,7 @@ def run_turn(
         if last_step:
             items.append({"role": "developer", "content": LAST_STEP_REMINDER})
         start = time.perf_counter()
-        response = call_model(client, model, items, effort, last_step)
+        response = call_model(client, model, items, effort, last_step, setup)
         seconds = time.perf_counter() - start
 
         # 模型这一步的全部输出（推理 + 工具调用）原样放回列表，下一步一起发回去。
@@ -200,10 +223,12 @@ def run_turn(
         steps.append(log_step(step, seconds, response, calls))
 
         if not calls:
-            return check_and_finish(
+            result = check_and_finish(
                 client, model, items, effort, response, citations, steps, turn_start,
-                cited_numbers or set(), length_limit([*(requirement_texts or []), question]),
+                cited_numbers or set(), length_limit([*(requirement_texts or []), question]), setup,
             )
+            result.arxiv_results = ctx.arxiv_results
+            return result
 
         # 一步里可能同时发起几个工具调用（比如对比两篇论文时各搜一次），逐个执行
         for i, call in enumerate(calls):
@@ -215,6 +240,12 @@ def run_turn(
             elif call.name == "update_memory":
                 # 记忆改了什么也记进日志：存没存、为什么，排查漏记、错记时要看
                 steps[-1].tool_calls[i] += f"\n      → {result['result']}"
+            elif call.name == "search_arxiv":
+                found = result["results"]
+                in_library = sum(r["in_library"] for r in found)
+                steps[-1].tool_calls[i] += f"\n      → {len(found)} 篇，其中 {in_library} 篇已在论文库里"
+                if "failed" in result:
+                    steps[-1].tool_calls[i] += f"；失败：{'；'.join(result['failed'])}"
             items.append({"type": "function_call_output", "call_id": call.call_id, "output": output})
 
     # 最后一步 tool_choice="none"，模型不会再调用工具，正常情况下走不到这里
@@ -225,11 +256,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="在命令行里跑一轮问答，打印每一步的工具调用和耗时")
     parser.add_argument("question")
     parser.add_argument("--effort", default=DEFAULT_REASONING_EFFORT, choices=["minimal", "low", "medium", "high"])
+    parser.add_argument("--web", action="store_true", help="打开联网搜索（可以用 search_arxiv）")
     args = parser.parse_args()
 
     load_dotenv()
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
-        result = run_turn(conn, OpenAI(), args.question, args.effort)
+        result = run_turn(conn, OpenAI(), args.question, args.effort, web_search=args.web)
 
     for s in result.steps:
         print(

@@ -21,6 +21,7 @@ app = FastAPI()
 class AskRequest(BaseModel):
     question: str
     conversation_id: UUID | None = None  # 不填表示开始一个新对话
+    web_search: bool = False  # 前端的“联网搜索”开关，打开时 Agent 才能去 arXiv 搜
 
 
 @app.get("/")
@@ -37,6 +38,6 @@ def ask_endpoint(req: AskRequest, x_access_code: str | None = Header(default=Non
     # 每个请求单独打开一个数据库连接，用完关闭；以后请求多了再换成连接池
     with psycopg.connect(DATABASE_URL, autocommit=True) as conn:
         try:
-            return ask(conn, client, req.conversation_id, req.question)
+            return ask(conn, client, req.conversation_id, req.question, web_search=req.web_search)
         except ConversationNotFound:
             raise HTTPException(status_code=404, detail="对话不存在")
