@@ -166,7 +166,8 @@ check("表头跳过，表格的一行算一句", "| ORPO【3】 | 2024 |" in sen
 check("句号后的右引号不单独成句", split_sentences("它不是一个“引用头。”而是一组组件【1】。") == ["它不是一个“引用头。”而是一组组件【1】。"],
       split_sentences("它不是一个“引用头。”而是一组组件【1】。"))
 scope = with_scope(answer)
-check("同一段里没挂引用的句子继承后面的引用", scope[0] == ("FLARE 先试写下一句。", ["1"], True), scope)
-check("不在带引用的段落里的句子没有编号", scope[-1] == ("可以打开联网搜索。", [], False), scope)
+check("同一段里没挂引用的句子继承后面的引用", scope[0][:3] == ("FLARE 先试写下一句。", ["1"], True), scope)
+check("不在带引用的段落里的句子没有编号", scope[-1][:3] == ("可以打开联网搜索。", [], False), scope)
+check("上下文带上了上一段", "ORPO" in scope[-1][3] and "可以打开联网搜索" in scope[-1][3], scope[-1][3])
 
 print(f"\n全部通过（{passed} 项）")

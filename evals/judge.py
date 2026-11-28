@@ -76,18 +76,21 @@ def split_sentences(answer: str) -> list[str]:
     return [s for p in split_paragraphs(answer) for s in p]
 
 
-def with_scope(answer: str) -> list[tuple[str, list[str], bool]]:
+def with_scope(answer: str) -> list[tuple[str, list[str], bool, str]]:
     """每句话和它算作引用的编号。段落末尾的引用覆盖整段：同一段里没挂引用的句子，继承后面最近一句的引用。
-    返回（句子，编号，是不是继承来的）"""
+    返回（句子，编号，是不是继承来的，上下文）。上下文是上一段和这一段的全文：评委只看一句话时，
+    会看不到"不合并时""阈值为 0 时"这类写在前面的前提，把对的句子判错"""
     out = []
-    for paragraph in split_paragraphs(answer):
+    paragraphs = split_paragraphs(answer)
+    for p_index, paragraph in enumerate(paragraphs):
+        context = "\n".join(" ".join(p) for p in paragraphs[max(0, p_index - 1):p_index + 1])
         own = [list(dict.fromkeys(CITATION.findall(s))) for s in paragraph]
         for i, sentence in enumerate(paragraph):
             if own[i]:
-                out.append((sentence, own[i], False))
+                out.append((sentence, own[i], False, context))
             else:
                 later = next((n for n in own[i + 1:] if n), [])
-                out.append((sentence, later, bool(later)))
+                out.append((sentence, later, bool(later), context))
     return out
 
 
@@ -118,7 +121,11 @@ CITED_PROMPT = """你是评测员。判断回答里的一句话有没有被它�
 - none：原文不支持这句话，或者说的是另一回事；算错了的数字也算 none。
 - absence：这句话是在说明"论文里没写、没报告某件事"（拒答句）。原文没法证明"没写"，这类句子不在这里判对错。
 - inference：这句话或者它所在的段落明确说明这是自己推断出来的、不是论文的结论（比如"这是从机制推出来的风险，不是论文报告的"）。
-  已经老实说明不是论文结论，就不按论文内容判对错。"""
+  已经老实说明不是论文结论，就不按论文内容判对错。
+补充：
+- 每段原文前面给了论文的标题、arXiv 编号和年份（元数据）。句子里的标题、编号、年份和元数据一致，就算有依据。
+- "上下文"只用来理解这句话指什么：写在前面的前提（比如"不合并时""阈值为 0 时"）、指代（"它""这篇"）、列表的小标题。
+  判断对象只是这一句，但要连同这些前提一起理解；只是回答开头的"有。""是的。"这类应答，判 full。"""
 CITED_FORMAT = schema("cited", {"label": {"type": "string", "enum": ["full", "partial", "none", "absence", "inference"]}, "reason": REASON})
 
 UNCITED_PROMPT = """你是评测员。回答里有一句话没有挂引用。判断它属于哪一种：
@@ -158,9 +165,16 @@ class Judge:
     def point(self, question: str, answer: str, point: str) -> dict:
         return self.ask(POINT_PROMPT, f"问题：{question}\n\n回答：\n{plain(answer)}\n\n参考要点：{point}", POINT_FORMAT)
 
-    def cited(self, sentence: str, sources: list[dict]) -> dict:
-        texts = "\n\n".join(f"【{s['number']}】{s['title']}，{s.get('section') or ''}\n{s['content']}" for s in sources)
-        return self.ask(CITED_PROMPT, f"句子：{plain(sentence)}\n\n它引用的原文：\n{texts}", CITED_FORMAT)
+    def cited(self, sentence: str, sources: list[dict], context: str = "") -> dict:
+        from checks import year_of
+
+        texts = "\n\n".join(
+            f"【{s['number']}】{s['title']}（arXiv:{s['arxiv_id']}，{year_of(s['arxiv_id']) or '年份未知'} 年），"
+            f"{s.get('section') or ''}\n{s['content']}"
+            for s in sources
+        )
+        content = f"上下文（只用来理解句子指什么）：\n{plain(context)}\n\n" if context else ""
+        return self.ask(CITED_PROMPT, f"{content}要判断的句子：{plain(sentence)}\n\n它引用的原文：\n{texts}", CITED_FORMAT)
 
     def uncited(self, sentence: str, answer: str) -> dict:
         return self.ask(UNCITED_PROMPT, f"整篇回答：\n{plain(answer)}\n\n没有挂引用的这句话：{plain(sentence)}", UNCITED_FORMAT)
@@ -181,12 +195,12 @@ def judge_citations(judge: Judge, turn: dict) -> list[dict]:
     """引用支持：每句话一条结果。answer 用内部编号，和 citations 的键一致"""
     answer, citations = turn["answer"], turn["citations"]
     out = []
-    for sentence, numbers, inherited in with_scope(answer):
+    for sentence, numbers, inherited, context in with_scope(answer):
         item = {"sentence": sentence, "numbers": [int(n) for n in numbers], "inherited": inherited}
         sources = [{"number": n, **citations[n]} for n in numbers if n in citations]
         if numbers and sources:
             item["kind"] = "cited"
-            item.update(judge.cited(sentence, sources))
+            item.update(judge.cited(sentence, sources, context))
         elif numbers:
             # 编号不在引用列表里：程序检查已经算作编造的引用，这里判不支持
             item.update(kind="cited", label="none", reason="引用的编号不存在（编造的引用）")
