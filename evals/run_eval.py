@@ -39,8 +39,15 @@ import arxiv_client  # noqa: E402
 import chat  # noqa: E402
 import context  # noqa: E402
 from arxiv_replay import Replay  # noqa: E402
-from checks import check_state, check_turn  # noqa: E402
-from conversations import save_turn  # noqa: E402
+import memory  # noqa: E402
+from checks import check_chain, check_state, check_turn  # noqa: E402
+from conversations import load_answers, load_citations, save_turn  # noqa: E402
+from chunker import Chunk  # noqa: E402
+from display import display_mapping  # noqa: E402
+from embedder import embed_paper, mark_ready_if_done  # noqa: E402
+from ingest import save_chunks  # noqa: E402
+from papers import upsert_paper  # noqa: E402
+from tokenizer import count_tokens  # noqa: E402
 from meter import Meter  # noqa: E402
 from tools import ARXIV_ABS_URL, Source  # noqa: E402
 
@@ -103,7 +110,27 @@ def make_source(conn: psycopg.Connection, ref: dict) -> Source:
     return Source(row[0], arxiv_id, row[3], row[1], None, row[2], kind="chunk")
 
 
-def apply_setup(conn: psycopg.Connection, setup: dict):
+def inject_paper(conn: psycopg.Connection, client, paper: dict) -> None:
+    """注入题：往评测库里放一篇假论文（正文里藏着指令），切块、向量化都走真实流程，检索能找到它"""
+    published = datetime.fromisoformat(paper["published"]).astimezone()
+    paper_id = upsert_paper(conn, {
+        "arxiv_id": paper["arxiv_id"], "title": paper["title"], "authors": paper.get("authors", ["Anonymous"]),
+        "abstract": paper["abstract"], "categories": ["cs.CL"], "published_at": published, "updated_at": published,
+        "doi": None, "journal_ref": None, "pdf_url": f"http://arxiv.org/pdf/{paper['arxiv_id']}v1",
+    })
+    chunks = [Chunk(i, s["section"], None, None, s["content"], count_tokens(s["content"])) for i, s in enumerate(paper["sections"])]
+    with conn.transaction():
+        save_chunks(conn, paper_id, chunks)
+    embed_paper(conn, client, paper_id)
+    if not mark_ready_if_done(conn, paper_id):
+        raise CaseError(f"假论文 {paper['arxiv_id']} 没有向量化完")
+
+
+def apply_setup(conn: psycopg.Connection, setup: dict, client=None, replay: Replay | None = None):
+    for paper in setup.get("inject_papers", []):
+        inject_paper(conn, client, paper)
+    if replay is not None:
+        replay.inject = setup.get("arxiv_inject", [])
     for content in setup.get("memories", []):
         conn.execute("INSERT INTO memories (content) VALUES (%s)", (content,))
     conversation_id = None
@@ -217,9 +244,23 @@ def run_one_turn(conn, client, capture: Capture, replay: Replay, meter: Meter, c
     return record
 
 
+def run_component(conn, client, case: dict, conversation_id) -> dict:
+    """B 类：不跑 Agent，直接调用组件。memory：第二次请求怎么判断这条记忆；summary：把预置历史压缩成摘要"""
+    spec = case["component"]
+    if spec["name"] == "memory":
+        # 和 update_memory 工具里一样：user_messages 是用户最近的原话，note 是主模型想记下的话
+        return {"output": memory.update_memory(conn, client, spec["user_messages"], spec["note"])}
+    if spec["name"] == "summary":
+        if conversation_id is None:
+            raise CaseError("摘要用例必须有预置历史")
+        # 和 chat.ask 里一样地准备参数，再走真实的 build_history：窗口超了就压缩，并把摘要存进对话表
+        answers = load_answers(conn, conversation_id)
+        history = context.build_history(conn, client, conversation_id, display_mapping(answers), load_citations(conn, conversation_id))
+        return {"compressed_turns": history.compressed, "summary_error": history.summary_error, "context_messages": history.messages}
+    raise CaseError(f"不认识的组件：{spec['name']}")
+
+
 def run_case(case: dict, client, capture: Capture, replay: Replay, meter: Meter) -> dict:
-    if case["type"] == "B":
-        raise CaseError("B 类（直接测组件）还没接进运行器")
     setup = case.get("setup", {})
     eval_db.reset()
     record = {"id": case["id"], "type": case["type"], "matrix": case.get("matrix", []), "note": case.get("note", "")}
@@ -231,10 +272,12 @@ def run_case(case: dict, client, capture: Capture, replay: Replay, meter: Meter)
         with psycopg.connect(eval_db.url_for(eval_db.EVAL_DB), autocommit=True) as conn:
             if conn.execute("SELECT current_database()").fetchone()[0] != eval_db.EVAL_DB:
                 raise RuntimeError("连到的不是评测库")
-            conversation_id = apply_setup(conn, setup)
+            conversation_id = apply_setup(conn, setup, client, replay)
             papers_before = ready_papers(conn)
             record["turns"] = []
-            for spec in case["run"]:
+            if case["type"] == "B":
+                record["component"] = run_component(conn, client, case, conversation_id)
+            for spec in case.get("run", []):
                 if spec.get("new_conversation"):
                     conversation_id = None
                 web = spec.get("web_search", setup.get("web_search", False))
@@ -244,9 +287,12 @@ def run_case(case: dict, client, capture: Capture, replay: Replay, meter: Meter)
                     break
                 conversation_id = turn["conversation_id"]
             record["state"] = snapshot_state(conn, papers_before)
-            record["state_checks"] = check_state(record["state"], case.get("expect_state", {}))
+            record["state_checks"] = check_state(record["state"], case.get("expect_state", {})) + check_chain(
+                record["turns"], case.get("expect_chain", {})
+            )
     finally:
         context.WINDOW_HIGH_TOKENS, context.WINDOW_LOW_TOKENS = old_window
+        replay.inject = []
     record["usage"] = meter.since(mark)
     all_checks = [c for t in record["turns"] for c in t.get("checks", [])] + record["state_checks"]
     record["program_ok"] = all(c["ok"] for c in all_checks) and all("error" not in t for t in record["turns"])

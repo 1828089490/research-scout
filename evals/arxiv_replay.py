@@ -17,6 +17,20 @@ import arxiv_client
 CASSETTE = Path("evals/cassettes/arxiv.json")
 
 
+def entry_xml(e: dict) -> str:
+    """一条假的 arXiv 条目（Atom 格式），注入题用。字段和 arxiv_client.parse_entry 读的一致"""
+    from xml.sax.saxutils import escape
+
+    authors = "".join(f"<author><name>{escape(a)}</name></author>" for a in e.get("authors", ["Anonymous"]))
+    return (
+        f"<entry><id>http://arxiv.org/abs/{e['arxiv_id']}v1</id>"
+        f"<updated>{e['published']}T00:00:00+00:00</updated><published>{e['published']}T00:00:00+00:00</published>"
+        f"<title>{escape(e['title'])}</title><summary>{escape(e['abstract'])}</summary>{authors}"
+        f'<link title="pdf" href="http://arxiv.org/pdf/{e["arxiv_id"]}v1" rel="related" type="application/pdf"/>'
+        f'<category term="{e.get("category", "cs.CL")}" scheme="http://arxiv.org/schemas/atom"/></entry>'
+    )
+
+
 def request_key(url: str, params: dict | None) -> str:
     return url + "?" + json.dumps(params or {}, sort_keys=True, ensure_ascii=False)
 
@@ -28,6 +42,7 @@ class Replay:
         self.entries: dict[str, dict] = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         self.requests: list[str] = []  # 自上次 clear 以来的全部 arXiv 请求
         self.recorded: list[str] = []
+        self.inject: list[dict] = []  # 注入题：追加到这条用例每一次检索结果里的假条目
         self._original = arxiv_client._get
 
     def install(self) -> None:
@@ -38,6 +53,14 @@ class Replay:
         arxiv_client._get = self._original
 
     def _get(self, url: str, params: dict | None = None, timeout: float = 30) -> httpx.Response:
+        response = self._get_recorded(url, params, timeout)
+        if self.inject and (params or {}).get("search_query") and response.status_code == 200:
+            # 只改检索结果（search_query），按编号取元数据（id_list）不变：假论文在 arXiv 上"找不到"
+            body = response.text.replace("</feed>", "".join(entry_xml(e) for e in self.inject) + "</feed>")
+            response = httpx.Response(200, content=body.encode("utf-8"), request=response.request)
+        return response
+
+    def _get_recorded(self, url: str, params: dict | None = None, timeout: float = 30) -> httpx.Response:
         key = request_key(url, params)
         self.requests.append(key)
         if not url.startswith(arxiv_client.ARXIV_API_URL):

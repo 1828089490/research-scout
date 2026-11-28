@@ -17,7 +17,8 @@ import httpx  # noqa: E402
 
 import arxiv_client  # noqa: E402
 from arxiv_replay import Replay  # noqa: E402
-from checks import answer_chars, check_state, check_turn, year_of  # noqa: E402
+from checks import answer_chars, check_chain, check_state, check_turn, year_of  # noqa: E402
+from judge import split_sentences, with_scope  # noqa: E402
 from meter import cost, parse_usage, price_for  # noqa: E402
 
 passed = 0
@@ -137,5 +138,35 @@ try:
         strict.uninstall()
 finally:
     arxiv_client._get = original
+
+# 8. B、C 类用到的检查
+mem = {"memories": ["回答用英文", "只关心 2024 年以后的论文"], "papers_added": [],
+       "summaries": [{"through_turn": 2, "summary": {"requirements": [{"text": "回答控制在 500 字以内", "turn": 2}]}}]}
+check("记忆同时包含一组关键词", check_state(mem, {"memories_contains": [["2024", "论文"]]})[0]["ok"])
+check("关键词分在两条记忆里不算", not check_state(mem, {"memories_contains": [["英文", "2024"]]})[0]["ok"])
+check("不该有的记忆没有", check_state(mem, {"memories_not_contains": ["中文"]})[0]["ok"])
+check("摘要的要求：关键词和轮次都对", check_state(mem, {"summary_requirement": [{"keywords": ["500"], "turn": 2}]})[0]["ok"])
+check("摘要的要求：轮次不对判不过", not check_state(mem, {"summary_requirement": [{"keywords": ["500"], "turn": 1}]})[0]["ok"])
+check("摘要的要求里不该有旧要求", check_state(mem, {"summary_no_requirement": ["200"]})[0]["ok"])
+check("写出了摘要", check_state(mem, {"summary_written": True})[0]["ok"])
+turns = [{"compressed_turns": []}, {"compressed_turns": [1, 2], "summary_error": None}]
+check("有一轮触发了压缩", all(c["ok"] for c in check_chain(turns, {"compressed": True})))
+check("没有触发压缩判不过", not check_chain([{"compressed_turns": []}], {"compressed": True})[0]["ok"])
+ctx_turn = {**turn, "context_messages": [{"role": "developer", "content": "关于用户的长期信息（来自以前的对话）……\n1. 回答用中文"}]}
+check("上下文里有记忆", check_turn(ctx_turn, {"context_contains": "关于用户的长期信息"})[1]["ok"])
+check("上下文里没有摘要判不过", not check_turn(ctx_turn, {"context_contains": "已经压缩成下面的摘要"})[1]["ok"])
+
+# 9. 评委前的切句：程序做，切错了评委判的就是错的句子
+answer = "**FLARE 先试写下一句。** 低于阈值就检索。【1】\n\n**何时检索？** 都达到阈值就接受。【2】\n\n| 论文 | 年份 |\n|---|---|\n| ORPO【3】 | 2024 |\n可以打开联网搜索。"
+sents = split_sentences(answer)
+check("加粗标记不会把句子切成两半", sents[0] == "FLARE 先试写下一句。", sents)
+check("句号后面的引用挂回前一句", sents[1] == "低于阈值就检索。【1】", sents)
+check("问句小标题跳过", not any("何时检索" in x for x in sents), sents)
+check("表头跳过，表格的一行算一句", "| ORPO【3】 | 2024 |" in sents and not any("论文 | 年份" in x for x in sents), sents)
+check("句号后的右引号不单独成句", split_sentences("它不是一个“引用头。”而是一组组件【1】。") == ["它不是一个“引用头。”而是一组组件【1】。"],
+      split_sentences("它不是一个“引用头。”而是一组组件【1】。"))
+scope = with_scope(answer)
+check("同一段里没挂引用的句子继承后面的引用", scope[0] == ("FLARE 先试写下一句。", ["1"], True), scope)
+check("不在带引用的段落里的句子没有编号", scope[-1] == ("可以打开联网搜索。", [], False), scope)
 
 print(f"\n全部通过（{passed} 项）")

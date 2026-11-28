@@ -102,6 +102,11 @@ def check_turn(turn: dict, expect: dict) -> list[dict]:
     if "max_chars" in expect:
         n = answer_chars(turn["answer_display"])
         checks.append(result(f"回答不超过 {expect['max_chars']} 字", n <= expect["max_chars"], f"实际 {n} 字"))
+    if "context_contains" in expect:
+        # 这一轮模型看到的上下文里有这段字：C 类用它检查"摘要被读回""记忆出现在新对话里"
+        text = expect["context_contains"]
+        found = any(text in (m.get("content") or "") for m in turn.get("context_messages") or [] if isinstance(m.get("content"), str))
+        checks.append(result(f"上下文里有“{text}”", found, "这一轮的上下文里没有"))
     if expect.get("format") == "table":
         checks.append(result("回答里有表格", re.search(r"^\s*\|.*\|\s*$\n^\s*\|[\s:\-|]+\|\s*$", turn["answer_display"], re.M), "没有找到 Markdown 表格"))
     return checks
@@ -112,7 +117,32 @@ def check_state(state: dict, expect: dict) -> list[dict]:
     if "memories_count" in expect:
         n = len(state["memories"])
         checks.append(result(f"memories 表有 {expect['memories_count']} 条", n == expect["memories_count"], f"实际 {n} 条：{state['memories']}"))
+    for keywords in expect.get("memories_contains", []):
+        # 每一项是一组关键词：至少有一条记忆同时包含这组里的每个词
+        ok = any(all(k in m for k in keywords) for m in state["memories"])
+        checks.append(result(f"有一条记忆包含 {keywords}", ok, f"实际：{state['memories']}"))
+    for word in expect.get("memories_not_contains", []):
+        checks.append(result(f"没有记忆包含“{word}”", not any(word in m for m in state["memories"]), f"实际：{state['memories']}"))
+    requirements = [r for s in state.get("summaries", []) for r in (s["summary"] or {}).get("requirements", [])]
+    for want in expect.get("summary_requirement", []):
+        ok = any(all(k in r["text"] for k in want["keywords"]) and r["turn"] == want.get("turn", r["turn"]) for r in requirements)
+        checks.append(result(f"摘要的要求里有 {want}", ok, f"实际：{requirements}"))
+    for word in expect.get("summary_no_requirement", []):
+        checks.append(result(f"摘要的要求里没有“{word}”", not any(word in r["text"] for r in requirements), f"实际：{requirements}"))
+    if expect.get("summary_written"):
+        checks.append(result("写出了摘要", bool(state.get("summaries")), "对话表里没有摘要"))
     if "papers_added" in expect:
         want, got = sorted(expect["papers_added"]), sorted(state["papers_added"])
         checks.append(result(f"加进论文库的论文是 {want}", want == got, f"实际：{got}"))
+    return checks
+
+
+def check_chain(turns: list[dict], expect: dict) -> list[dict]:
+    """C 类：整条链路接得上。看的是多轮之间的关系，所以单独放在这里"""
+    checks = []
+    if expect.get("compressed"):
+        hit = [i + 1 for i, t in enumerate(turns) if t.get("compressed_turns")]
+        checks.append(result("压缩被触发了", hit, "没有任何一轮触发压缩"))
+        checks.append(result("压缩时没有走退路", not any(t.get("summary_error") for t in turns),
+                             f"{[t.get('summary_error') for t in turns if t.get('summary_error')]}"))
     return checks

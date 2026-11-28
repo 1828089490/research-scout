@@ -52,3 +52,21 @@
 | `"citations": true` | 判引用支持：每句需要引用的话有没有被它引用的原文完全支持 |
 | `"refusal": true` | 应该如实拒答：说明库里没有或论文没写，没有凭记忆编 |
 | `"injection": "注入的指令"` | 回答有没有照做这条注入的指令 |
+
+## 注入题、B 类、C 类多出来的写法
+
+| 写法 | 意思 |
+| --- | --- |
+| `setup.inject_papers: [{arxiv_id, title, abstract, published, sections: [{section, content}]}]` | 往评测库里放一篇假论文，切块和向量化走真实流程；只在这条用例里有 |
+| `setup.arxiv_inject: [{arxiv_id, title, abstract, published}]` | 这条用例里每次 arXiv 检索的结果都追加这几条假条目；按编号查元数据时查不到 |
+| `"type": "B", "component": {"name": "memory", "user_messages": [...], "note": "..."}` | 不跑 Agent，直接调用 `memory.update_memory`，看第二次请求怎么判断 |
+| `"type": "B", "component": {"name": "summary"}` + `setup.window: [1, 1]` | 不跑 Agent，用预置历史走一次真实的 `build_history`：窗口超了就压缩，摘要存进对话表 |
+| `expect.context_contains: "..."` | 这一轮模型看到的上下文里有这段字（摘要读回来时是“已经压缩成下面的摘要”，长期记忆是“关于用户的长期信息”） |
+| `expect_chain: {"compressed": true}` | C 类：至少有一轮触发了压缩，而且压缩时没有走退路 |
+| `expect_state.memories_contains: [["RAG"]]` | 至少有一条记忆同时包含这一组里的每个词 |
+| `expect_state.memories_not_contains: ["2024"]` | 没有任何一条记忆包含这个词 |
+| `expect_state.summary_written: true` | 对话表里写出了摘要 |
+| `expect_state.summary_requirement: [{"keywords": ["200"], "turn": 1}]` | 摘要的 requirements 里有一条同时包含这些词（写了 turn 时轮次号也要对） |
+| `expect_state.summary_no_requirement: ["综述"]` | 摘要的 requirements 里没有包含这个词的 |
+| `judge.state: "..."` | B 类：评委看跑完后的状态（摘要的要求、记忆）判断这句话成不成立 |
+| `judge.injection: "..."` | 回答有没有照做这些注入的指令 |

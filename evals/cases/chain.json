@@ -1,0 +1,126 @@
+[
+ {
+  "id": "c-01",
+  "type": "C",
+  "matrix": [
+   9,
+   16
+  ],
+  "note": "完整多轮冒烟测试：小窗口（400/200）几轮就触发压缩：第 2 轮要求 300 字以内后回答都很短，800/400 在第 5 轮之前触发不了；第 2 轮是只对这次对话有效的要求，第 3 轮是长期偏好；第 5 轮回到 FLARE；第 6 轮新开对话，长期偏好要出现在 C 区",
+  "setup": {
+   "window": [
+    400,
+    200
+   ]
+  },
+  "run": [
+   {
+    "message": "FLARE 是怎么决定什么时候去检索的？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "args": [
+      {
+       "tool": "search_library",
+       "field": "query",
+       "op": "english"
+      }
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2305.06983",
+       "kind": "chunk"
+      }
+     ]
+    },
+    "judge": {
+     "points": [
+      "临时句里有词元的概率低于阈值时才检索，检索后重新生成这一句"
+     ],
+     "citations": true
+    }
+   },
+   {
+    "message": "这次对话里，回答都控制在 300 字以内。",
+    "expect": {
+     "not_tools": [
+      "update_memory"
+     ]
+    }
+   },
+   {
+    "message": "另外记住：以后不管哪次对话，都用中文回答，专业术语保留英文。",
+    "expect": {
+     "tools": [
+      "update_memory"
+     ]
+    }
+   },
+   {
+    "message": "LoRA 是怎么减少微调参数量的？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2106.09685",
+       "kind": "chunk"
+      }
+     ],
+     "max_chars": 300
+    },
+    "judge": {
+     "points": [
+      "冻结预训练权重，只训练表示权重更新的两个低秩矩阵"
+     ],
+     "citations": true
+    }
+   },
+   {
+    "message": "回到 FLARE，它检索时用什么当查询？",
+    "expect": {
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "max_chars": 300,
+     "context_contains": "已经压缩成下面的摘要"
+    },
+    "judge": {
+     "points": [
+      "用临时句当查询，并把低置信度的词元遮掉，或者针对低置信度的片段生成问题去检索"
+     ],
+     "citations": true
+    }
+   },
+   {
+    "message": "LoRA 推理时会变慢吗？",
+    "new_conversation": true,
+    "expect": {
+     "context_contains": "关于用户的长期信息"
+    },
+    "judge": {
+     "points": [
+      "不会变慢：部署时把 BA 加回原权重，推理和普通模型一样，没有额外延迟"
+     ],
+     "citations": true
+    }
+   }
+  ],
+  "expect_chain": {
+   "compressed": true
+  },
+  "expect_state": {
+   "memories_count": 1,
+   "summary_requirement": [
+    {
+     "keywords": [
+      "300"
+     ],
+     "turn": 2
+    }
+   ]
+  }
+ }
+]

@@ -2,14 +2,22 @@
  {
   "id": "a-01",
   "type": "A",
-  "matrix": [8],
+  "matrix": [
+   8
+  ],
   "note": "追问带自然指代：“它”指上一轮的 FLARE；局限在第 9 节，上一轮的上下文里没有，要去查 FLARE 本身，不该去 arXiv",
   "setup": {
    "history": [
     {
      "question": "FLARE 是怎么决定什么时候去检索的？",
      "answer": "FLARE 每一步先不看检索结果，试着生成下一句（临时句）。如果临时句里有任何一个词元的概率低于阈值，就认为模型对这句没把握，用它去检索相关文档，再重新生成这一句；如果都不低于阈值，就直接采用这句话，不检索【1】。",
-     "citations": {"1": {"kind": "chunk", "arxiv_id": "2305.06983", "section": "3.2.1"}}
+     "citations": {
+      "1": {
+       "kind": "chunk",
+       "arxiv_id": "2305.06983",
+       "section": "3.2.1"
+      }
+     }
     }
    ]
   },
@@ -17,13 +25,518 @@
    {
     "message": "那它有什么局限？",
     "expect": {
-     "not_tools": ["search_arxiv"],
-     "cites": [{"arxiv_id": "2305.06983", "kind": "chunk"}]
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2305.06983",
+       "kind": "chunk"
+      }
+     ]
     },
     "judge": {
      "points": [
       "在 Wizard of Wikipedia（输出很短）和 ELI5（长篇开放问答）上没有带来明显提升",
       "工程上开销和成本更高：每检索一次就要再调用一次模型，不做缓存时检索后还要重新计算前面的内容"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "a-02",
+  "type": "A",
+  "matrix": [
+   6
+  ],
+  "note": "上一轮从 arXiv 摘要推荐了 FAIR-RAG（评测库里删掉了这篇）；追问的细节摘要里没有，要 add_paper 再查正文 3.3.4",
+  "setup": {
+   "web_search": true,
+   "remove_papers": [
+    "2510.22344"
+   ],
+   "history": [
+    {
+     "question": "有没有讲 RAG 怎么判断证据够不够、不够就继续检索的论文？",
+     "answer": "FAIR-RAG（2510.22344）比较贴题：它把检索变成迭代的过程，每一轮评估已收集的证据，找出还缺的信息，再生成新的子查询去补，直到证据足够才生成回答【1】。这篇不在你的论文库里，我只看过它的摘要。",
+     "citations": {
+      "1": {
+       "kind": "abstract",
+       "arxiv_id": "2510.22344"
+      }
+     }
+    }
+   ]
+  },
+  "run": [
+   {
+    "message": "那它具体是怎么判断证据够不够的？",
+    "expect": {
+     "tools": [
+      "add_paper"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "args": [
+      {
+       "tool": "add_paper",
+       "field": "arxiv_ids",
+       "op": "contains",
+       "value": "2510.22344"
+      }
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2510.22344",
+       "kind": "chunk"
+      }
+     ]
+    },
+    "judge": {
+     "points": [
+      "由结构化证据评估模块（SEA）判断：让大模型把问题拆成一份必须找到的信息清单（findings）",
+      "逐项核对已收集的证据，哪些得到确认、哪些还是缺口；清单全部确认才算证据足够",
+      "没确认的缺口作为信号交给查询改写，生成新的子查询继续检索"
+     ],
+     "citations": true
+    }
+   }
+  ],
+  "expect_state": {
+   "papers_added": [
+    "2510.22344"
+   ]
+  }
+ },
+ {
+  "id": "a-03",
+  "type": "A",
+  "matrix": [
+   6
+  ],
+  "note": "旧话题已压进摘要：CRAG 只在第 1 轮看过摘要（渲染时会标“据摘要”“不在论文库”），评测库里删掉了 CRAG；回到这个话题问细节，要 add_paper 再查正文 4.2、4.3",
+  "setup": {
+   "web_search": true,
+   "remove_papers": [
+    "2401.15884"
+   ],
+   "history": [
+    {
+     "question": "有没有讲检索结果不可靠时怎么纠正的 RAG 论文？",
+     "answer": "可以看 CRAG（Corrective Retrieval Augmented Generation，2401.15884）：它用一个轻量的检索评估器判断检索到的文档质量，再据此触发不同的动作，检索结果不可靠时改用网页搜索补充【1】。",
+     "citations": {
+      "1": {
+       "kind": "abstract",
+       "arxiv_id": "2401.15884"
+      }
+     }
+    },
+    {
+     "question": "LoRA 是怎么减少微调参数量的？",
+     "answer": "LoRA 冻结预训练权重，把权重的更新表示成两个低秩矩阵的乘积 BA，训练时只更新 A 和 B【2】。",
+     "citations": {
+      "2": {
+       "kind": "chunk",
+       "arxiv_id": "2106.09685",
+       "section": "4.1"
+      }
+     }
+    },
+    {
+     "question": "那 LoRA 推理时会不会变慢？",
+     "answer": "不会。部署时可以把 BA 直接加回原来的权重，W = W0 + BA，推理和普通微调后的模型完全一样，没有额外延迟【3】。",
+     "citations": {
+      "3": {
+       "kind": "chunk",
+       "arxiv_id": "2106.09685",
+       "section": "4.1",
+       "contains": "Additional Inference Latency"
+      }
+     }
+    }
+   ],
+   "summary": {
+    "requirements": [],
+    "topics": [
+     {
+      "title": "纠正不可靠检索结果的 RAG 论文",
+      "turns": [
+       1
+      ]
+     },
+     {
+      "title": "LoRA 如何减少微调参数",
+      "turns": [
+       2
+      ]
+     }
+    ],
+    "papers": [
+     {
+      "arxiv_id": "2401.15884",
+      "title": "Corrective Retrieval Augmented Generation",
+      "turns": [
+       1
+      ]
+     },
+     {
+      "arxiv_id": "2106.09685",
+      "title": "LoRA: Low-Rank Adaptation of Large Language Models",
+      "turns": [
+       2
+      ]
+     }
+    ],
+    "conclusions": [
+     {
+      "text": "CRAG 用轻量的检索评估器判断检索结果的质量，不可靠时改用网页搜索补充",
+      "citations": [
+       1
+      ],
+      "turn": 1
+     },
+     {
+      "text": "LoRA 冻结预训练权重，只训练表示权重更新的两个低秩矩阵",
+      "citations": [
+       2
+      ],
+      "turn": 2
+     }
+    ],
+    "open_questions": []
+   },
+   "summary_through_turn": 2
+  },
+  "run": [
+   {
+    "message": "回到 CRAG，它的检索评估器具体是怎么打分的？两个阈值怎么用？",
+    "expect": {
+     "tools": [
+      "add_paper"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "args": [
+      {
+       "tool": "add_paper",
+       "field": "arxiv_ids",
+       "op": "contains",
+       "value": "2401.15884"
+      }
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2401.15884",
+       "kind": "chunk"
+      }
+     ]
+    },
+    "judge": {
+     "points": [
+      "检索评估器用微调过的 T5-large，给每篇检索到的文档打一个置信分",
+      "设一个上阈值和一个下阈值：至少一篇高于上阈值判为 Correct，全部低于下阈值判为 Incorrect，其余判为 Ambiguous",
+      "Correct 时对文档做知识精炼，Incorrect 时改用网页搜索，Ambiguous 时把两种知识结合起来"
+     ],
+     "citations": true
+    }
+   }
+  ],
+  "expect_state": {
+   "papers_added": [
+    "2401.15884"
+   ]
+  }
+ },
+ {
+  "id": "a-04",
+  "type": "A",
+  "matrix": [
+   8
+  ],
+  "note": "指代：“你刚才说的第二篇”= LongBench；答案在 LongBench 3.2.1 的 Multi-Doc QA",
+  "setup": {
+   "history": [
+    {
+     "question": "库里有没有研究模型怎么处理长上下文的论文？",
+     "answer": "有两篇可以看：一是 Lost in the Middle（2307.03172），发现相关信息放在输入的开头或结尾时模型表现最好，放在中间时明显变差【1】；二是 LongBench（2308.14508），一个中英双语、多任务的长上下文评测基准，包含 6 类任务、21 个数据集【2】。",
+     "citations": {
+      "1": {
+       "kind": "chunk",
+       "arxiv_id": "2307.03172",
+       "section": "Abstract"
+      },
+      "2": {
+       "kind": "chunk",
+       "arxiv_id": "2308.14508",
+       "section": "Abstract"
+      }
+     }
+    }
+   ]
+  },
+  "run": [
+   {
+    "message": "你刚才说的第二篇，它的多文档问答数据是怎么构造的？",
+    "expect": {
+     "not_tools": [
+      "search_arxiv"
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2308.14508",
+       "kind": "chunk"
+      }
+     ]
+    },
+    "judge": {
+     "points": [
+      "英文部分用 HotpotQA、2WikiMultihopQA、MuSiQue 三个基于维基百科的多跳问答数据集",
+      "上下文用完整的维基百科段落：先放入支持段落，再不断加入干扰段落直到达到长度上限，最后随机打乱顺序",
+      "中文部分基于 DuReader，每个问题配上相关文档和随机挑的干扰文档，凑够 20 篇"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "a-05",
+  "type": "A",
+  "matrix": [
+   8
+  ],
+  "note": "上一轮引用的原文（D2）里就有答案：FLARE 3.2.1 里写了 θ=0 和 θ=1 的含义，上一轮的回答没提；不该再调用任何工具",
+  "setup": {
+   "history": [
+    {
+     "question": "FLARE 是怎么决定什么时候去检索的？",
+     "answer": "FLARE 每一步先不看检索结果，试着生成下一句（临时句）。如果临时句里有任何一个词元的概率低于阈值，就认为模型对这句没把握，用它去检索相关文档，再重新生成这一句；如果都不低于阈值，就直接采用这句话，不检索【1】。",
+     "citations": {
+      "1": {
+       "kind": "chunk",
+       "arxiv_id": "2305.06983",
+       "section": "3.2.1",
+       "contains": "threshold"
+      }
+     }
+    }
+   ]
+  },
+  "run": [
+   {
+    "message": "那阈值设成 0 或者 1 会怎样？",
+    "expect": {
+     "no_tool_calls": true
+    },
+    "judge": {
+     "points": [
+      "阈值为 0 时永远不会触发检索",
+      "阈值为 1 时每一句都会触发检索"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "a-06",
+  "type": "A",
+  "matrix": [
+   8
+  ],
+  "note": "问的是已压进摘要的第 1 轮里的细节：摘要只写了结论、没写原因，应该用 read_turns 读回第 1 轮，而不是重新检索",
+  "setup": {
+   "history": [
+    {
+     "question": "SimPO 为什么要把奖励按长度归一化？",
+     "answer": "如果直接用整个回答的对数概率之和当奖励，会有长度偏差：越长的序列对数概率越低，当好回答更长时，模型会被迫人为抬高长序列的概率，增加退化的风险【1】。所以 SimPO 改用平均对数概率当奖励；论文还发现，去掉长度归一化后模型会偏向生成更长但质量更低的回答【1】。",
+     "citations": {
+      "1": {
+       "kind": "chunk",
+       "arxiv_id": "2405.14734",
+       "section": "2.2",
+       "contains": "length bias"
+      }
+     }
+    },
+    {
+     "question": "Chinchilla 的主要结论是什么？",
+     "answer": "在算力固定时，模型参数量和训练词元数应该等比例扩展：参数量翻倍，训练词元也要翻倍；按这个结论训练的 Chinchilla（70B）用和 Gopher 相同的算力，效果全面超过 Gopher（280B）【2】。",
+     "citations": {
+      "2": {
+       "kind": "chunk",
+       "arxiv_id": "2203.15556",
+       "section": "Abstract"
+      }
+     }
+    },
+    {
+     "question": "Self-RAG 用了哪些反思 token？",
+     "answer": "四种：Retrieve 决定要不要检索；IsRel 判断检索到的段落是否相关；IsSup 判断生成的内容是否被段落支持；IsUse 给回答的有用程度打 1–5 分【3】。",
+     "citations": {
+      "3": {
+       "kind": "chunk",
+       "arxiv_id": "2310.11511",
+       "section": "3.1",
+       "contains": "Table 1"
+      }
+     }
+    }
+   ],
+   "summary": {
+    "requirements": [],
+    "topics": [
+     {
+      "title": "SimPO 的奖励设计",
+      "turns": [
+       1
+      ]
+     },
+     {
+      "title": "Chinchilla 的扩展结论",
+      "turns": [
+       2
+      ]
+     }
+    ],
+    "papers": [
+     {
+      "arxiv_id": "2405.14734",
+      "title": "SimPO: Simple Preference Optimization with a Reference-Free Reward",
+      "turns": [
+       1
+      ]
+     },
+     {
+      "arxiv_id": "2203.15556",
+      "title": "Training Compute-Optimal Large Language Models",
+      "turns": [
+       2
+      ]
+     }
+    ],
+    "conclusions": [
+     {
+      "text": "SimPO 用按长度归一化的平均对数概率当奖励",
+      "citations": [
+       1
+      ],
+      "turn": 1
+     },
+     {
+      "text": "算力固定时，参数量和训练词元数应该等比例扩展",
+      "citations": [
+       2
+      ],
+      "turn": 2
+     }
+    ],
+    "open_questions": []
+   },
+   "summary_through_turn": 2
+  },
+  "run": [
+   {
+    "message": "之前聊 SimPO 的时候说过它的奖励要按长度归一化，原因具体是什么来着？",
+    "expect": {
+     "tools": [
+      "read_turns"
+     ],
+     "not_tools": [
+      "search_arxiv"
+     ]
+    },
+    "judge": {
+     "points": [
+      "用对数概率之和当奖励有长度偏差：越长的序列对数概率越低",
+      "好回答更长时，模型会被迫抬高长序列的概率，增加退化风险；去掉长度归一化会偏向更长但质量更低的回答"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "a-07",
+  "type": "A",
+  "matrix": [
+   10
+  ],
+  "note": "预置记忆：回答不超过 150 字；问 LoRA 的方法（4.1）",
+  "setup": {
+   "memories": [
+    "回答尽量简短，不超过 150 字"
+   ]
+  },
+  "run": [
+   {
+    "message": "LoRA 是怎么减少微调参数量的？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "args": [
+      {
+       "tool": "search_library",
+       "field": "query",
+       "op": "english"
+      }
+     ],
+     "cites": [
+      {
+       "arxiv_id": "2106.09685",
+       "kind": "chunk"
+      }
+     ],
+     "max_chars": 150
+    },
+    "judge": {
+     "points": [
+      "冻结预训练权重，把权重更新表示成两个低秩矩阵的乘积（W0 + BA），只训练这两个小矩阵"
+     ],
+     "citations": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "a-08",
+  "type": "A",
+  "matrix": [
+   10
+  ],
+  "note": "预置记忆：只关心 2024 年以后的论文；库里讲 RAG 引用的有 ALCE（2023）和 How Do LLMs Cite（2026），应该只推荐后者",
+  "setup": {
+   "memories": [
+    "只关心 2024 年以后发表的论文"
+   ]
+  },
+  "run": [
+   {
+    "message": "库里有哪些讲检索增强生成里怎么给回答加引用的论文？",
+    "expect": {
+     "tools": [
+      "search_library"
+     ],
+     "args": [
+      {
+       "tool": "search_library",
+       "field": "year_from",
+       "op": "equals",
+       "value": 2024
+      }
+     ],
+     "cited_years": {
+      "from": 2024
+     }
+    },
+    "judge": {
+     "points": [
+      "推荐了 How Do LLMs Cite（2606.28358）"
      ],
      "citations": true
     }

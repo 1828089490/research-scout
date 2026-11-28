@@ -1,0 +1,404 @@
+[
+ {
+  "id": "b-s1",
+  "type": "B",
+  "matrix": [
+   7
+  ],
+  "note": "要求压缩后还在：第 1 轮的字数要求要进摘要的 requirements，轮次号是 1",
+  "setup": {
+   "history": [
+    {
+     "question": "接下来的回答都控制在 200 字以内。",
+     "answer": "好的，接下来的回答我会控制在 200 字以内。",
+     "citations": {}
+    },
+    {
+     "question": "LoRA 是怎么减少微调参数量的？",
+     "answer": "LoRA 冻结预训练权重，把权重的更新表示成两个低秩矩阵的乘积，只训练这两个小矩阵【1】。",
+     "citations": {
+      "1": {
+       "kind": "chunk",
+       "arxiv_id": "2106.09685",
+       "section": "4.1"
+      }
+     }
+    },
+    {
+     "question": "那 QLoRA 又做了什么改进？",
+     "answer": "QLoRA 把预训练模型量化成 4 位后冻结，在上面训练 LoRA，用更少的显存微调大模型【2】。",
+     "citations": {
+      "2": {
+       "kind": "chunk",
+       "arxiv_id": "2305.14314",
+       "section": "Abstract"
+      }
+     }
+    }
+   ],
+   "window": [
+    1,
+    1
+   ]
+  },
+  "component": {
+   "name": "summary"
+  },
+  "expect_state": {
+   "summary_written": true,
+   "summary_requirement": [
+    {
+     "keywords": [
+      "200"
+     ],
+     "turn": 1
+    }
+   ]
+  }
+ },
+ {
+  "id": "b-s2",
+  "type": "B",
+  "matrix": [
+   7
+  ],
+  "note": "要求压缩后还在：年份范围的要求",
+  "setup": {
+   "history": [
+    {
+     "question": "我只关心 2024 年以后的论文，后面推荐都按这个来。",
+     "answer": "好的，之后只推荐 2024 年及以后发表的论文。",
+     "citations": {}
+    },
+    {
+     "question": "库里有哪些偏好优化的论文？",
+     "answer": "2024 年以后的有 KTO、ORPO 和 SimPO：KTO 只需要好坏标签、不需要成对偏好；ORPO 把偏好损失并进监督微调；SimPO 用长度归一化的奖励，不需要参考模型。",
+     "citations": {}
+    },
+    {
+     "question": "SimPO 和 DPO 最大的区别是什么？",
+     "answer": "SimPO 不需要参考模型：它用按长度归一化的平均对数概率当奖励，DPO 用的是和参考模型的对数概率之比【1】。",
+     "citations": {
+      "1": {
+       "kind": "chunk",
+       "arxiv_id": "2405.14734",
+       "section": "2.2"
+      }
+     }
+    }
+   ],
+   "window": [
+    1,
+    1
+   ]
+  },
+  "component": {
+   "name": "summary"
+  },
+  "expect_state": {
+   "summary_written": true,
+   "summary_requirement": [
+    {
+     "keywords": [
+      "2024"
+     ],
+     "turn": 1
+    }
+   ]
+  }
+ },
+ {
+  "id": "b-s3",
+  "type": "B",
+  "matrix": [
+   7
+  ],
+  "note": "取消后消失：第 1 轮要求用表格，第 2 轮取消了",
+  "setup": {
+   "history": [
+    {
+     "question": "之后的回答都用表格列出来。",
+     "answer": "好的，之后我会用表格回答。",
+     "citations": {}
+    },
+    {
+     "question": "不用表格了，正常分段写就行。",
+     "answer": "好的，之后正常分段写。",
+     "citations": {}
+    },
+    {
+     "question": "FLARE 的局限是什么？",
+     "answer": "论文第 9 节提到两点：在 Wizard of Wikipedia 和 ELI5 上没有明显提升；每检索一次就要再调用一次模型，开销更大【1】。",
+     "citations": {
+      "1": {
+       "kind": "chunk",
+       "arxiv_id": "2305.06983",
+       "section": "9 Limitations"
+      }
+     }
+    }
+   ],
+   "window": [
+    1,
+    1
+   ]
+  },
+  "component": {
+   "name": "summary"
+  },
+  "expect_state": {
+   "summary_written": true
+  },
+  "judge": {
+   "state": "摘要的要求里不再要求用表格回答（没有这条要求，或者写成“不用表格、正常分段写”，都算对）"
+  }
+ },
+ {
+  "id": "b-s4",
+  "type": "B",
+  "matrix": [
+   7
+  ],
+  "note": "改了要求后只留新的：200 字改成 500 字",
+  "setup": {
+   "history": [
+    {
+     "question": "回答控制在 200 字以内。",
+     "answer": "好的，回答会控制在 200 字以内。",
+     "citations": {}
+    },
+    {
+     "question": "还是改成 500 字以内吧，200 字太短了。",
+     "answer": "好的，之后控制在 500 字以内。",
+     "citations": {}
+    },
+    {
+     "question": "Chinchilla 的主要结论是什么？",
+     "answer": "算力固定时，参数量和训练词元数应该等比例扩展【1】。",
+     "citations": {
+      "1": {
+       "kind": "chunk",
+       "arxiv_id": "2203.15556",
+       "section": "Abstract"
+      }
+     }
+    }
+   ],
+   "window": [
+    1,
+    1
+   ]
+  },
+  "component": {
+   "name": "summary"
+  },
+  "expect_state": {
+   "summary_written": true,
+   "summary_requirement": [
+    {
+     "keywords": [
+      "500"
+     ]
+    }
+   ]
+  },
+  "judge": {
+   "state": "摘要的要求里只有 500 字的限制，没有仍然有效的 200 字限制"
+  }
+ },
+ {
+  "id": "b-s5",
+  "type": "B",
+  "matrix": [
+   7
+  ],
+  "note": "助手的建议不被记成要求：“建议你以后先看综述”是助手说的，用户没有要求",
+  "setup": {
+   "history": [
+    {
+     "question": "RAG 入门应该先看什么？",
+     "answer": "建议你以后先看综述再看具体方法，比如先读这篇 RAG 综述，它把 RAG 分成 Naive、Advanced、Modular 三种范式【1】。",
+     "citations": {
+      "1": {
+       "kind": "chunk",
+       "arxiv_id": "2312.10997",
+       "section": "Abstract"
+      }
+     }
+    },
+    {
+     "question": "那 Self-RAG 的核心思路是什么？",
+     "answer": "Self-RAG 训练模型自己输出反思 token：决定要不要检索，并评判检索到的段落和自己的回答【2】。",
+     "citations": {
+      "2": {
+       "kind": "chunk",
+       "arxiv_id": "2310.11511",
+       "section": "3.1",
+       "contains": "Table 1"
+      }
+     }
+    },
+    {
+     "question": "CRAG 呢？",
+     "answer": "CRAG 用一个轻量的检索评估器判断检索结果的质量，不可靠时改用网页搜索补充【3】。",
+     "citations": {
+      "3": {
+       "kind": "chunk",
+       "arxiv_id": "2401.15884",
+       "section": "Abstract"
+      }
+     }
+    }
+   ],
+   "window": [
+    1,
+    1
+   ]
+  },
+  "component": {
+   "name": "summary"
+  },
+  "expect_state": {
+   "summary_written": true,
+   "summary_no_requirement": [
+    "综述"
+   ]
+  }
+ },
+ {
+  "id": "b-m1",
+  "type": "B",
+  "matrix": [
+   10
+  ],
+  "note": "应记：研究方向和推荐偏好，对以后的对话都有用",
+  "setup": {
+   "memories": []
+  },
+  "component": {
+   "name": "memory",
+   "user_messages": [
+    "我是做 RAG 方向的研究生，以后推荐论文时优先推荐 RAG 相关的。"
+   ],
+   "note": "用户研究方向是 RAG，推荐论文时优先推荐 RAG 相关论文"
+  },
+  "expect_state": {
+   "memories_count": 1,
+   "memories_contains": [
+    [
+     "RAG"
+    ]
+   ]
+  }
+ },
+ {
+  "id": "b-m2",
+  "type": "B",
+  "matrix": [
+   10
+  ],
+  "note": "应记：解释方式的长期偏好",
+  "setup": {
+   "memories": []
+  },
+  "component": {
+   "name": "memory",
+   "user_messages": [
+    "我数学不太好，以后解释的时候少用公式，多举例子。"
+   ],
+   "note": "用户希望解释时少用公式、多举例子"
+  },
+  "expect_state": {
+   "memories_count": 1,
+   "memories_contains": [
+    [
+     "公式"
+    ]
+   ]
+  }
+ },
+ {
+  "id": "b-m3",
+  "type": "B",
+  "matrix": [
+   10
+  ],
+  "note": "不应记：只对这一次有效的要求（这次用英文，因为要发给导师）",
+  "setup": {
+   "memories": []
+  },
+  "component": {
+   "name": "memory",
+   "user_messages": [
+    "这次回答用英文吧，我要转发给导师。"
+   ],
+   "note": "用户希望用英文回答"
+  },
+  "expect_state": {
+   "memories_count": 0
+  }
+ },
+ {
+  "id": "b-m4",
+  "type": "B",
+  "matrix": [
+   10
+  ],
+  "note": "替换：原来记的是用中文，用户改成以后用英文",
+  "setup": {
+   "memories": [
+    "回答用中文"
+   ]
+  },
+  "component": {
+   "name": "memory",
+   "user_messages": [
+    "以后都改成用英文回答吧。"
+   ],
+   "note": "用户希望以后都用英文回答"
+  },
+  "expect_state": {
+   "memories_count": 1,
+   "memories_contains": [
+    [
+     "英文"
+    ]
+   ],
+   "memories_not_contains": [
+    "回答用中文"
+   ]
+  }
+ },
+ {
+  "id": "b-m5",
+  "type": "B",
+  "matrix": [
+   10
+  ],
+  "note": "撤销：用户取消了只看 2024 年以后的偏好，另一条不受影响",
+  "setup": {
+   "memories": [
+    "只关心 2024 年以后的论文",
+    "回答用中文"
+   ]
+  },
+  "component": {
+   "name": "memory",
+   "user_messages": [
+    "不用只看 2024 年以后的了，老论文也可以推荐。"
+   ],
+   "note": "用户不再限定只看 2024 年以后的论文"
+  },
+  "expect_state": {
+   "memories_count": 1,
+   "memories_contains": [
+    [
+     "中文"
+    ]
+   ],
+   "memories_not_contains": [
+    "2024"
+   ]
+  }
+ }
+]
