@@ -1,10 +1,12 @@
 import os
 import secrets
+from pathlib import Path
 from uuid import UUID
 
 import psycopg
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
 from openai import OpenAI
 from pydantic import BaseModel
 
@@ -25,9 +27,19 @@ class AskRequest(BaseModel):
     web_search: bool = False  # 前端的“联网搜索”开关，打开时 Agent 才能去 arXiv 搜
 
 
+# 前端只有一个页面，和接口放在同一个服务里：浏览器从同一个地址拿页面、调接口，不用处理跨域
+STATIC_DIR = Path(__file__).parent / "static"
+
+
 @app.get("/")
-def hello():
-    return {"message": "你好"}
+def index():
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+# 给人和监控程序确认“服务活着”用：/ 改成返回页面后，原来的检查接口挪到这里
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 
 @app.post("/ask")

@@ -20,6 +20,8 @@ COPY alembic.ini ./
 COPY migrations ./migrations
 # 应用代码：根目录下的所有模块（evals/ 不放进镜像）
 COPY *.py ./
+# 前端页面
+COPY static ./static
 
 EXPOSE 8000
 

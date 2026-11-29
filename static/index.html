@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>research-scout</title>
+<style>
+  :root { --fg: #1f2328; --muted: #656d76; --line: #d0d7de; --bg: #f6f8fa; --accent: #0969da; --user: #ddf4ff; --err: #cf222e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.65 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--fg); background: #fff; }
+  header { position: sticky; top: 0; z-index: 1; background: #fff; border-bottom: 1px solid var(--line); }
+  .bar { max-width: 860px; margin: 0 auto; padding: 10px 16px; display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
+  .bar h1 { font-size: 17px; margin: 0 auto 0 0; }
+  .bar label { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 6px; }
+  input[type=password] { width: 150px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; }
+  button { padding: 5px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); cursor: pointer; font: inherit; font-size: 13px; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-size: 15px; padding: 8px 18px; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  main { max-width: 860px; margin: 0 auto; padding: 16px 16px 150px; }
+  .empty { color: var(--muted); text-align: center; margin-top: 18vh; }
+  .msg { margin: 14px 0; }
+  .msg.user .body { background: var(--user); border-radius: 10px; padding: 8px 12px; display: inline-block; max-width: 90%; white-space: pre-wrap; }
+  .msg.user { text-align: right; }
+  .msg.user .body { text-align: left; }
+  .msg.bot .body { border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+  .msg.bot .body p { margin: .4em 0; }
+  .msg.bot .body table { border-collapse: collapse; margin: .6em 0; font-size: 14px; display: block; overflow-x: auto; }
+  .msg.bot .body th, .msg.bot .body td { border: 1px solid var(--line); padding: 4px 8px; vertical-align: top; }
+  .msg.bot .body th { background: var(--bg); }
+  .msg.bot .body code { background: var(--bg); padding: 1px 4px; border-radius: 4px; font-size: 13px; }
+  .msg.bot .body h3, .msg.bot .body h4, .msg.bot .body h5, .msg.bot .body h6 { margin: .8em 0 .3em; }
+  sup.cite { color: var(--accent); cursor: pointer; font-size: 11px; padding: 0 1px; }
+  .meta { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .pending { color: var(--muted); }
+  .error { color: var(--err); }
+  .cites { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--line); font-size: 13px; }
+  .cites ol { margin: 4px 0; padding-left: 0; list-style: none; }
+  .cites li { padding: 2px 4px; border-radius: 4px; }
+  .cites li.hit { background: #fff8c5; }
+  .cites .num { color: var(--accent); margin-right: 4px; }
+  .cites .sec { color: var(--muted); }
+  .cards { margin-top: 10px; display: grid; gap: 8px; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 13px; background: var(--bg); }
+  .card .sub { color: var(--muted); }
+  .card summary { cursor: pointer; color: var(--muted); }
+  footer { position: fixed; bottom: 0; left: 0; right: 0; background: #fff; border-top: 1px solid var(--line); }
+  .composer { max-width: 860px; margin: 0 auto; padding: 10px 16px; display: flex; gap: 10px; align-items: flex-end; }
+  textarea { flex: 1; resize: none; min-height: 44px; max-height: 180px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <h1>research-scout</h1>
+    <label>访问码 <input id="code" type="password" autocomplete="off"></label>
+    <label><input id="remember" type="checkbox"> 记住访问码</label>
+    <label><input id="web" type="checkbox"> 联网搜索</label>
+    <button id="new">新对话</button>
+  </div>
+</header>
+<main id="messages">
+  <div class="empty" id="empty">问一个关于论文库的问题，比如“有哪些讲 RAG 什么时候触发检索的论文？”</div>
+</main>
+<footer>
+  <div class="composer">
+    <textarea id="question" rows="1" placeholder="输入问题，Enter 发送，Shift+Enter 换行"></textarea>
+    <button id="send" class="primary">发送</button>
+  </div>
+</footer>
+<script>
+// ---- 渲染回答：BEGIN ----
+// 回答是模型写的 Markdown，内容可能带着论文原文里的任意字符。先把整段转义成纯文本，
+// 再只把我们认识的几种格式（标题、列表、表格、粗体、代码、引用编号）换成 HTML，
+// 这样回答里就算出现 HTML 标签也只会原样显示，不会被浏览器执行（防 XSS）。
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function inline(s) {
+  return s
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/【(\d+)】/g, '<sup class="cite" data-n="$1">[$1]</sup>');
+}
+const RE_HEADING = /^(#{1,4})\s+(.*)$/;
+const RE_LIST = /^\s*([-*]|\d+[.)])\s+/;
+const RE_ROW = /^\s*\|.*\|\s*$/;
+const RE_SEP = /^\s*\|[\s:|-]+\|\s*$/;
+function renderMarkdown(text) {
+  const lines = escapeHtml(text).split("\n");
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    const h = line.match(RE_HEADING);
+    if (h) {
+      const level = Math.min(h[1].length + 2, 6);
+      out.push(`<h${level}>${inline(h[2])}</h${level}>`);
+      i++;
+      continue;
+    }
+    if (RE_ROW.test(line) && i + 1 < lines.length && RE_SEP.test(lines[i + 1])) {
+      const cells = l => l.trim().replace(/^\||\|$/g, "").split("|").map(c => inline(c.trim()));
+      const head = cells(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && RE_ROW.test(lines[i])) { rows.push(cells(lines[i])); i++; }
+      out.push("<table><thead><tr>" + head.map(c => `<th>${c}</th>`).join("") + "</tr></thead><tbody>"
+        + rows.map(r => "<tr>" + r.map(c => `<td>${c}</td>`).join("") + "</tr>").join("") + "</tbody></table>");
+      continue;
+    }
+    if (RE_LIST.test(line)) {
+      const ordered = /^\s*\d+[.)]\s+/.test(line);
+      const items = [];
+      while (i < lines.length && RE_LIST.test(lines[i])) { items.push(inline(lines[i].replace(RE_LIST, ""))); i++; }
+      const tag = ordered ? "ol" : "ul";
+      out.push(`<${tag}>` + items.map(t => `<li>${t}</li>`).join("") + `</${tag}>`);
+      continue;
+    }
+    // 普通段落：第一行一定收进来（避免死循环），后面的行遇到空行或别的格式就停
+    const para = [inline(line)];
+    i++;
+    while (i < lines.length && lines[i].trim() && !RE_HEADING.test(lines[i]) && !RE_LIST.test(lines[i]) && !RE_ROW.test(lines[i])) {
+      para.push(inline(lines[i]));
+      i++;
+    }
+    out.push("<p>" + para.join("<br>") + "</p>");
+  }
+  return out.join("\n");
+}
+// ---- 渲染回答：END ----
+
+const $ = s => document.querySelector(s);
+const state = { conversationId: null, busy: false };
+const CODE_KEY = "research-scout-access-code";
+
+// 访问码：勾了“记住”才存进浏览器（localStorage），否则刷新页面就要重新输入
+const saved = localStorage.getItem(CODE_KEY);
+if (saved) { $("#code").value = saved; $("#remember").checked = true; }
+$("#remember").addEventListener("change", () => {
+  if ($("#remember").checked) localStorage.setItem(CODE_KEY, $("#code").value.trim());
+  else localStorage.removeItem(CODE_KEY);
+});
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;  // textContent 不会被当成 HTML，天然安全
+  return node;
+}
+function safeLink(url) {
+  return /^https?:\/\//.test(url || "") ? url : null;  // 只放行 http(s) 链接，挡掉 javascript: 这类
+}
+function addMessage(role) {
+  $("#empty")?.remove();
+  const msg = el("div", `msg ${role}`);
+  const body = el("div", "body");
+  msg.appendChild(body);
+  $("#messages").appendChild(msg);
+  return body;
+}
+function scrollToBottom() { window.scrollTo(0, document.body.scrollHeight); }
+
+function renderAnswer(body, data) {
+  body.innerHTML = renderMarkdown(data.answer || "（没有回答）");
+
+  if (data.citations && data.citations.length) {
+    const box = el("div", "cites");
+    box.appendChild(el("div", "sec", "引用"));
+    const list = el("ol");
+    for (const c of data.citations) {
+      const li = el("li");
+      li.dataset.n = c.number;
+      li.appendChild(el("span", "num", `[${c.number}]`));
+      const link = safeLink(c.link);
+      const title = link ? el("a", null, c.title) : el("span", null, c.title);
+      if (link) { title.href = link; title.target = "_blank"; title.rel = "noopener noreferrer"; }
+      li.appendChild(title);
+      li.appendChild(el("span", "sec", ` · ${c.kind === "abstract" ? "arXiv 摘要" : (c.section || "")}`));
+      list.appendChild(li);
+    }
+    box.appendChild(list);
+    body.appendChild(box);
+    // 点正文里的 [n]：把下面对应的引用高亮一下
+    body.querySelectorAll("sup.cite").forEach(sup => sup.addEventListener("click", () => {
+      const target = list.querySelector(`li[data-n="${sup.dataset.n}"]`);
+      if (!target) return;
+      list.querySelectorAll("li.hit").forEach(x => x.classList.remove("hit"));
+      target.classList.add("hit");
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }));
+  }
+
+  if (data.arxiv_results && data.arxiv_results.length) {
+    const cards = el("div", "cards");
+    cards.appendChild(el("div", "meta", "这一轮在 arXiv 上搜到的论文"));
+    for (const p of data.arxiv_results) {
+      const card = el("div", "card");
+      const link = safeLink(p.link);
+      const title = link ? el("a", null, p.title) : el("strong", null, p.title);
+      if (link) { title.href = link; title.target = "_blank"; title.rel = "noopener noreferrer"; }
+      card.appendChild(title);
+      card.appendChild(el("div", "sub", `${p.authors || ""} · ${p.year || ""} · ${p.in_library ? "已在论文库" : "不在论文库"}`));
+      if (p.abstract) {
+        const details = el("details");
+        details.appendChild(el("summary", null, "摘要"));
+        details.appendChild(el("div", null, p.abstract));
+        card.appendChild(details);
+      }
+      cards.appendChild(card);
+    }
+    body.appendChild(cards);
+  }
+
+  body.appendChild(el("div", "meta", `${data.steps} 步 · ${data.seconds} 秒`));
+}
+
+function setBusy(busy) {
+  state.busy = busy;
+  $("#send").disabled = busy;
+  $("#new").disabled = busy;
+}
+
+async function send() {
+  const question = $("#question").value.trim();
+  if (!question || state.busy) return;
+  const code = $("#code").value.trim();
+  if (!code) { alertInline("先在右上角填访问码"); $("#code").focus(); return; }
+  if ($("#remember").checked) localStorage.setItem(CODE_KEY, code);
+
+  addMessage("user").textContent = question;
+  $("#question").value = "";
+  autoGrow();
+  const body = addMessage("bot");
+  body.appendChild(el("div", "pending", "思考中… 0 秒"));
+  scrollToBottom();
+  setBusy(true);
+  const started = Date.now();
+  const timer = setInterval(() => {
+    const p = body.querySelector(".pending");
+    if (p) p.textContent = `思考中… ${Math.round((Date.now() - started) / 1000)} 秒`;
+  }, 1000);
+
+  try {
+    let resp;
+    try {
+      resp = await fetch("/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Access-Code": code },
+        body: JSON.stringify({ question, conversation_id: state.conversationId, web_search: $("#web").checked }),
+      });
+    } catch {
+      throw new Error("连不上服务器，检查一下网络");
+    }
+    let data = null;
+    try { data = await resp.json(); } catch { /* 出错时返回的可能不是 JSON */ }
+    if (!resp.ok) {
+      let message = (data && data.detail) || `服务器出错了（HTTP ${resp.status}）`;
+      if (resp.status === 404) { state.conversationId = null; message += "，接下来的问题会开始一个新对话"; }
+      throw new Error(message);
+    }
+    state.conversationId = data.conversation_id;
+    renderAnswer(body, data);
+  } catch (e) {
+    body.innerHTML = "";
+    body.appendChild(el("div", "error", e.message));
+  } finally {
+    clearInterval(timer);
+    setBusy(false);
+    scrollToBottom();
+  }
+}
+
+function alertInline(text) {
+  const body = addMessage("bot");
+  body.appendChild(el("div", "error", text));
+  scrollToBottom();
+}
+
+function newConversation() {
+  state.conversationId = null;
+  $("#messages").innerHTML = "";
+  $("#messages").appendChild(el("div", "empty", "新对话。问一个关于论文库的问题吧。"));
+  $("#messages").firstChild.id = "empty";
+  $("#question").focus();
+}
+
+function autoGrow() {
+  const t = $("#question");
+  t.style.height = "auto";
+  t.style.height = Math.min(t.scrollHeight, 180) + "px";
+}
+
+$("#send").addEventListener("click", send);
+$("#new").addEventListener("click", newConversation);
+$("#question").addEventListener("input", autoGrow);
+$("#question").addEventListener("keydown", e => {
+  // isComposing：正在用输入法选字时按回车，是在确认候选词，不能当成发送
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+});
+</script>
+</body>
+</html>
