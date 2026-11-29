@@ -28,8 +28,9 @@ services:
     # 启动时先执行数据库迁移，成功后再启动网页服务（参照 Onyx 的 api_server）
     # exec：让 fastapi 替换掉 sh，成为容器里的 1 号进程，docker stop 发出的停止信号能直接送到它
     command: ["sh", "-c", "alembic upgrade head && exec fastapi run main.py --host 0.0.0.0 --port 8000"]
+    # 只绑定本机：公网请求走 Tailscale Funnel（HTTPS）转进来，8000 端口不再对外开放
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       # 下载的 PDF 和 HTML 缓存，重建容器后仍然保留
       - appdata:/app/data

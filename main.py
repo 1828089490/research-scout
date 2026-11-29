@@ -15,7 +15,8 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 ACCESS_CODE = os.environ["ACCESS_CODE"]
 
 client = OpenAI()
-app = FastAPI()
+# 关掉自动生成的接口文档（/docs、/redoc、/openapi.json）：服务对公网开放后，不把接口清单公开出去
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 
 class AskRequest(BaseModel):
